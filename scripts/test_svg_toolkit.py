@@ -10,10 +10,12 @@ Run with: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -268,6 +270,120 @@ class SvgToolkitTidyDigestTest(unittest.TestCase):
             self.assertNotIn("<|", once)
             self.assertNotIn("|>", once)
             self.assertEqual(once, tk._scrub_control_seqs(once))
+
+
+# ---------------------------------------------------------------------------
+# N11/N12 tests (plan §4.1 N15 reserved these two rows in this file; the
+# block above is the untouched N7/N15 toolkit suite). Both need PIL because
+# the corpus is PNG and the source-ink read is PIL -- on a box without PIL
+# they SKIP, they never fail, and everything above still runs PIL-free.
+# ---------------------------------------------------------------------------
+
+import hashlib
+import shutil
+import tempfile
+
+try:  # module-level probe, never a hard import (the `[3.11]` CI rule)
+    import PIL.Image  # noqa: F401
+
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
+
+import svg_corpus
+import svg_fidelity
+
+TRACE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+    '<rect x="100" y="100" width="312" height="312" fill="none" '
+    'stroke="black" stroke-width="20"/>'
+    "</svg>"
+)
+
+
+def _sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@unittest.skipUnless(_HAS_PIL, "PIL required to write/read the corpus PNGs")
+class SvgCorpusFidelityTest(unittest.TestCase):
+    def test_corpus_determinism(self):
+        # N11 acceptance: two runs into two different dirs -> identical file
+        # hashes. Fixed smaller size: fast, and exercises the same code path
+        # the bench uses (DEFAULT_SIZE is covered by the CLI smoke run).
+        dir_a = tempfile.mkdtemp(prefix="svg_corpus_a_")
+        dir_b = tempfile.mkdtemp(prefix="svg_corpus_b_")
+        try:
+            corpus_a = svg_corpus.build_corpus(dir_a, size=128)
+            corpus_b = svg_corpus.build_corpus(dir_b, size=128)
+            self.assertEqual(len(corpus_a), 6)
+            self.assertEqual(
+                sorted(p.stem for p in corpus_a), sorted(svg_corpus.CORPUS_NAMES)
+            )
+            for pa, pb in zip(sorted(corpus_a), sorted(corpus_b)):
+                self.assertEqual(pa.name, pb.name)
+                self.assertEqual(_sha256(pa), _sha256(pb), "not deterministic: " + pa.name)
+            man = svg_corpus.manifest(corpus_a)
+            names = [row["name"] for row in man]
+            self.assertEqual(names, sorted(names))  # manifest sorted by name
+            self.assertEqual(set(names), set(svg_corpus.CORPUS_NAMES))
+            for row in man:
+                self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$")
+                box = row["ink_bbox"]
+                self.assertIsNotNone(box, row["name"] + " has no ink")
+                self.assertEqual(len(box), 4)
+                self.assertGreater(box[2], box[0])
+                self.assertGreater(box[3], box[1])
+                self.assertGreater(row["aspect"], 0.0)
+        finally:
+            shutil.rmtree(dir_a, ignore_errors=True)
+            shutil.rmtree(dir_b, ignore_errors=True)
+
+    def test_score_without_renderer(self):
+        # N12 acceptance row: with NO renderer resolvable the Score keeps
+        # every Tier-1 metric (aspect_err_ink non-null), reports
+        # renderer == "none", leaves both Tier-2 metrics None, and the CLI
+        # exits 0 -- the gate is never blocked by a missing package (§5).
+        tmp = tempfile.mkdtemp(prefix="svg_fidelity_")
+        try:
+            corpus = svg_corpus.build_corpus(os.path.join(tmp, "corpus"), size=128)
+            src = next(p for p in corpus if p.name == "icon_ring.png")
+            svg = os.path.join(tmp, "trace.svg")
+            with open(svg, "w", encoding="utf-8") as fh:
+                fh.write(TRACE_SVG)
+            s = svg_fidelity.score(str(src), svg, renderer="none")
+            self.assertEqual(s.renderer, "none")
+            self.assertIsNone(s.iou_ink)
+            self.assertIsNone(s.mae_luma)
+            self.assertIsNotNone(s.aspect_err_ink)
+            self.assertTrue(s.valid_xml)
+            self.assertTrue(s.has_close)
+            self.assertEqual(s.n_image_elems, 0)
+            self.assertEqual(s.n_paths, 0)  # the fixture is a <rect>, no <path>
+            self.assertEqual(s.viewBox, (0.0, 0.0, 512.0, 512.0))
+            self.assertEqual(s.gen_tokens, 0)  # caller pass-through defaults
+            self.assertEqual(s.wall_s, 0.0)
+            # a square ring around a square source: aspect error is small
+            self.assertLess(s.aspect_err_ink, 0.5)
+            # Tier-1 purity does not silently acquire a renderer:
+            s2 = svg_fidelity.score(str(src), svg, renderer="nonexistent-backend")
+            self.assertEqual(s2.renderer, "none")
+            self.assertIsNone(s2.iou_ink)
+            # CLI path (main() return value == the process exit code)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = svg_fidelity.main([str(src), svg, "--renderer", "none", "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf_out.getvalue())
+            self.assertEqual(payload["renderer"], "none")
+            self.assertIsNone(payload["iou_ink"])
+            self.assertIsNotNone(payload["aspect_err_ink"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
