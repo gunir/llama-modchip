@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -290,6 +291,75 @@ def parse_and_validate(svg_text: str) -> SvgReport:
     return rep
 
 
+def _arc_reachable_points(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    rx: float,
+    ry: float,
+    phi_deg: float,
+    large_arc: float,
+    sweep: float,
+) -> List[Tuple[float, float]]:
+    """Axis extremes an elliptical arc actually sweeps through.
+
+    An arc's endpoints alone UNDERSTATE the geometry it paints: the vendor's
+    donut is `M512 142A370 370 0 1 1 512 882 ...`, whose two endpoints share an
+    x, so an endpoint-only box calls a circle 20 px wide. This is the
+    endpoint-to-centre reparametrisation of SVG 1.1 F.6.5/F.6.6 plus the
+    four candidate angles where x or y is extremal - geometry, not a
+    rasteriser (§5 rejects a renderer, not a bounding box). Rotated arcs
+    fall back to the ellipse's whole box, which over-shoots a little instead
+    of silently under-shooting.
+    """
+    rx, ry = abs(rx), abs(ry)
+    if rx <= 0 or ry <= 0 or (x1 == x2 and y1 == y2):
+        return []
+    phi = math.radians(phi_deg % 360.0)
+    cos_p, sin_p = math.cos(phi), math.sin(phi)
+    dx, dy = (x1 - x2) / 2.0, (y1 - y2) / 2.0
+    x1p = cos_p * dx + sin_p * dy
+    y1p = -sin_p * dx + cos_p * dy
+    lam = (x1p / rx) ** 2 + (y1p / ry) ** 2
+    if lam > 1.0:  # radii too small: the spec scales them up
+        s = math.sqrt(lam)
+        rx *= s
+        ry *= s
+    den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+    if den <= 0:
+        return []
+    num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+    co = (1.0 if large_arc != sweep else -1.0) * math.sqrt(max(0.0, num / den))
+    cxp = co * rx * y1p / ry
+    cyp = -co * ry * x1p / rx
+    cx = cos_p * cxp - sin_p * cyp + (x1 + x2) / 2.0
+    cy = sin_p * cxp + cos_p * cyp + (y1 + y2) / 2.0
+    two_pi = 2.0 * math.pi
+    theta1 = math.atan2((y1p - cyp) / ry, (x1p - cxp) / rx)
+    dtheta = math.atan2((-y1p - cyp) / ry, (-x1p - cxp) / rx) - theta1
+    dtheta %= two_pi
+    if sweep == 0 and dtheta > 0:
+        dtheta -= two_pi
+    elif sweep == 1 and dtheta < 0:
+        dtheta += two_pi
+
+    def swept(t: float) -> bool:
+        off = (t - theta1) % two_pi if dtheta > 0 else (theta1 - t) % two_pi
+        return off <= abs(dtheta) + 1e-9
+
+    pts: List[Tuple[float, float]] = []
+    if abs(sin_p) < 1e-9:  # unrotated (every trace seen in practice)
+        for t in (0.0, math.pi / 2, math.pi, 3.0 * math.pi / 2):
+            if swept(t):
+                pts.append((cx + rx * math.cos(t), cy + ry * math.sin(t)))
+    else:  # conservative: the ellipse's own axis box
+        for px in (cx - rx, cx + rx):
+            for py in (cy - ry, cy + ry):
+                pts.append((px, py))
+    return pts
+
+
 def _path_points(d: str) -> Optional[List[Tuple[float, float]]]:
     """Absolute anchor + control points of one path ``d`` string.
 
@@ -484,8 +554,13 @@ def _path_points(d: str) -> Optional[List[Tuple[float, float]]]:
                 y, i = got_y
                 if rel:
                     x, y = cx + x, cy + y
-                pts.append((x, y))  # arc endpoints; the sweep bulge is not
-                cx, cy = x, y  # "drawn geometry" in the control-point model
+                pts.append((x, y))
+                pts.extend(
+                    _arc_reachable_points(
+                        cx, cy, x, y, rx, ry, rot, got_laf[0], got_sf[0]
+                    )
+                )  # the sweep's axis extremes, not just the endpoints
+                cx, cy = x, y
                 last_ctrl = None
             else:
                 return None  # command we do not understand (not in the
@@ -517,15 +592,16 @@ def _merge_box(
     return acc
 
 
-def _primitive_boxes(svg_text: str) -> Optional[List[float]]:
+def _primitive_boxes(svg_text: str) -> List[List[float]]:
     """Boxes of simple shapes: rect, circle, ellipse, line, polyline, polygon.
 
     Real model output mixes these with <path>; ignoring them would shrink
     the content bbox of otherwise-valid documents. Coordinates are taken in
     user space — transforms are NOT composed (that would be a renderer in
-    disguise, §5). Malformed shapes are skipped, never fatal.
+    disguise, §5). Malformed shapes are skipped, never fatal. One box per
+    element (not a merged union), so _drop_backdrops can judge each element.
     """
-    acc: Optional[List[float]] = None
+    boxes: List[List[float]] = []
     for m in _PRIMITIVE_RE.finditer(svg_text):
         name = m.group(1).lower()
         attrs = _attrs_of(m.group(2))
@@ -565,11 +641,53 @@ def _primitive_boxes(svg_text: str) -> Optional[List[float]]:
             continue  # malformed primitive: skip
         if w < 0 or h < 0:
             continue
-        acc = _merge_box(acc, x, y, x + w, y + h)
-    return acc
+        boxes.append([x, y, x + w, y + h])
+    return boxes
 
 
-def content_bbox(svg_text: str) -> Optional[Box]:
+# Unlimited-SVG, like most tracers, opens its documents with a backdrop covering
+# the whole canvas: <g id="background"><path d="M0 0H1024V1024H0Z"
+# fill="#ffffff"/></g>. Counted as content it makes the content box the canvas
+# every time, which turns aspect_err_ink into a function of the source image
+# alone - measured in the bake-off, where all three arms scored the same
+# aspect_err_ink per image to 15 significant digits.
+_BACKDROP_COVER = 0.995
+
+
+def _canvas_box(svg_text: str) -> Optional[Box]:
+    """Root canvas: ``viewBox`` if present, else the root ``width``/``height``."""
+    m = re.search(r"<svg\b([^>]*)>", svg_text, re.IGNORECASE)
+    if not m:
+        return None
+    attrs = _attrs_of(m.group(1))
+    vb = _parse_viewbox(attrs.get("viewBox") or attrs.get("viewbox"))
+    if vb is not None:
+        return vb
+    try:
+        return (0.0, 0.0, float(attrs["width"]), float(attrs["height"]))
+    except (KeyError, ValueError):
+        return None
+
+
+def _covers_canvas(box: Box, canvas: Box, frac: float = _BACKDROP_COVER) -> bool:
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    cw, ch = canvas[2] - canvas[0], canvas[3] - canvas[1]
+    if cw <= 0 or ch <= 0:
+        return False
+    return bw >= frac * cw and bh >= frac * ch
+
+
+def _drop_backdrops(
+    boxes: List[List[float]], canvas: Optional[Box], frac: float = _BACKDROP_COVER
+) -> List[List[float]]:
+    """Drop elements spanning the whole canvas - unless that is all there is."""
+    if canvas is None or not boxes:
+        return list(boxes)
+    kept = [b for b in boxes if not _covers_canvas(b, canvas, frac)]
+    return kept or list(boxes)
+
+
+def content_bbox(svg_text: str, *, ignore_backdrop: bool = True) -> Optional[Box]:
     """(x0, y0, x1, y1) of the drawn geometry, stdlib only, never raises.
 
     Primary source is path data: every anchor AND bezier control point of
@@ -582,11 +700,16 @@ def content_bbox(svg_text: str) -> Optional[Box]:
     real output mixes them with paths. Malformed path/shape data is skipped
     per-item; transforms and <use> indirection are not composed. Returns
     None when no geometry was found.
+
+    ``ignore_backdrop`` (default True) excludes elements that cover the whole
+    canvas, because the vendor model opens every document with a full-canvas
+    white path. Keeping it would report the canvas as the content box and make
+    the Tier-1 ``aspect_err_ink`` metric blind to the trace itself.
     """
     if not svg_text:
         return None
-    acc: Optional[List[float]] = None
     stripped = _COMMENT_RE.sub("", svg_text)
+    boxes: List[List[float]] = []
     for m in _D_ATTR_RE.finditer(stripped):
         d = m.group(1) if m.group(1) is not None else m.group(2)
         if not d:
@@ -596,12 +719,21 @@ def content_bbox(svg_text: str) -> Optional[Box]:
             continue  # malformed or empty: skip this path, never fatal
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
-        acc = _merge_box(acc, min(xs), min(ys), max(xs), max(ys))
-    pbox = _primitive_boxes(stripped)
-    if pbox is not None:
-        acc = _merge_box(acc, pbox[0], pbox[1], pbox[2], pbox[3])
-    if acc is None:
+        boxes.append([min(xs), min(ys), max(xs), max(ys)])
+    boxes.extend(_primitive_boxes(stripped))
+    if not boxes:
         return None
+    if ignore_backdrop:
+        canvas = _canvas_box(stripped)
+        if canvas is None:
+            union = _merge_box(None, *boxes[0])
+            for b in boxes[1:]:
+                union = _merge_box(union, b[0], b[1], b[2], b[3])
+            canvas = (union[0], union[1], union[2], union[3])
+        boxes = _drop_backdrops(boxes, canvas)
+    acc = _merge_box(None, *boxes[0])
+    for b in boxes[1:]:
+        acc = _merge_box(acc, b[0], b[1], b[2], b[3])
     return acc[0], acc[1], acc[2], acc[3]
 
 

@@ -161,8 +161,10 @@ class SvgToolkitGeometryTest(unittest.TestCase):
         # M 10 10 -> c cp1 (15,15) cp2 (30,30) end (40,40)
         box_rel = tk.content_bbox(BBOX_REL_SVG)
         self.assertEqual(box_rel, (10.0, 10.0, 40.0, 40.0))
-        # arc endpoints, absolute and relative (packed "01" flags)
-        self.assertEqual(tk.content_bbox(ARC_SVG), (10.0, 80.0, 110.0, 80.0))
+        # arc endpoints AND the axis extremes the sweep actually passes
+        # through: "M 10 80 A 25 25 0 0 1 60 80" is the upper half of a circle
+        # centred at (35, 80), so the box must reach y = 55, not stop at y = 80
+        self.assertEqual(tk.content_bbox(ARC_SVG), (10.0, 55.0, 110.0, 80.0))
         # mixed simple primitives are folded in
         self.assertEqual(tk.content_bbox(PRIMITIVES_SVG), (0.0, 20.0, 95.0, 95.0))
         # malformed path data is skipped, never fatal
@@ -171,6 +173,51 @@ class SvgToolkitGeometryTest(unittest.TestCase):
             tk.content_bbox('<svg><path d="oops"/><rect x="1" y="2" width="3" height="4"/></svg>'),
             (1.0, 2.0, 4.0, 6.0),
         )
+
+    def test_content_bbox_arc_sweep_extremes(self):
+        # A full circle written as two 180-degree arcs (exactly what the vendor
+        # model emits for a donut) must box as the circle, not as its two ends.
+        ring = '<svg viewBox="0 0 1024 1024"><path d="M512 142A370 370 0 1 1 512 882 370 370 0 1 1 512 142Z"/></svg>'
+        self.assertEqual(tk.content_bbox(ring), (142.0, 142.0, 882.0, 882.0))
+        # a quarter arc must NOT inherit the whole ellipse box
+        quarter = '<svg viewBox="0 0 100 100"><path d="M10 50 A40 40 0 0 1 50 10"/></svg>'
+        box = tk.content_bbox(quarter)
+        self.assertAlmostEqual(box[0], 10.0)
+        self.assertAlmostEqual(box[1], 10.0)
+        self.assertLess(box[2], 50.01)
+        self.assertLess(box[3], 50.01)
+        # degenerate / zero-radius arcs must not raise or invent geometry
+        self.assertEqual(tk.content_bbox('<svg><path d="M5 5 A0 0 0 0 1 9 9"/></svg>'), (5.0, 5.0, 9.0, 9.0))
+        self.assertEqual(
+            tk.content_bbox('<svg><path d="M7 7 A10 10 0 0 1 7 7"/></svg>'), (7.0, 7.0, 7.0, 7.0)
+        )
+
+    def test_content_bbox_ignores_full_canvas_backdrop(self):
+        # What Unlimited-SVG actually emits: a white full-canvas path first,
+        # then the trace. Without the backdrop rule the content box is the
+        # canvas, and aspect_err_ink measures the padding instead of the trace.
+        vendor = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" '
+            'viewBox="0 0 1024 1024">'
+            '<g id="background"><path d="M0 0H1024V1024H0Z" fill="#ffffff"/></g>'
+            '<path d="M200 300H700V800H200Z"/></g>'
+        )
+        self.assertEqual(tk.content_bbox(vendor), (200.0, 300.0, 700.0, 800.0))
+        self.assertEqual(
+            tk.content_bbox(vendor, ignore_backdrop=False), (0.0, 0.0, 1024.0, 1024.0)
+        )
+        # width/height instead of viewBox, and a <rect> backdrop
+        alt = (
+            '<svg width="100" height="50"><rect width="100" height="50" fill="#fff"/>'
+            '<circle cx="50" cy="25" r="10"/></svg>'
+        )
+        self.assertEqual(tk.content_bbox(alt), (40.0, 15.0, 60.0, 35.0))
+        # everything covering the canvas -> keep it, never return None
+        only = '<svg viewBox="0 0 10 10"><path d="M0 0H10V10H0Z"/></svg>'
+        self.assertEqual(tk.content_bbox(only), (0.0, 0.0, 10.0, 10.0))
+        # an element at 100% width but 50% height is content, not a backdrop
+        band = '<svg viewBox="0 0 100 100"><path d="M0 0H100V50H0Z"/></svg>'
+        self.assertEqual(tk.content_bbox(band), (0.0, 0.0, 100.0, 50.0))
 
     def test_aspect_err_detects_half_scale(self):
         # half-scale output keeps the aspect: the §5 discriminator is ~0
