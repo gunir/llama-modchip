@@ -15,6 +15,7 @@
 #   ./modchip checksums             # Print pinned v3.2.5 Fleet GGUF & portable binary SHA-256s
 #   ./modchip tui                   # Launch interactive Curses TUI controller
 #   ./modchip stop                  # Stop background server & gateway
+#   ./modchip svg <install|start|stop|status|run|digest> [args]  # Unlimited-SVG raster→vector helper (:8790)
 # ==============================================================================
 set -euo pipefail
 
@@ -89,6 +90,15 @@ DSV4_FRACTAL_MODEL="${WORKSPACE_DIR}/models/dsv4-fractal/DeepSeek-V4-Flash-0731-
 DSV4_ABLIT_MODEL="${WORKSPACE_DIR}/models/dsv4-abliterated-fractal/DeepSeek-V4-Flash-0731-Abliterated-Fractal-00001-of-00003.gguf"
 FRACTAL_MODEL="${WORKSPACE_DIR}/models/NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64.gguf"
 Q4_MODEL="${WORKSPACE_DIR}/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"
+# Unlimited-SVG raster→vector helper (plan M1(b)): NEVER added to resolve_default_model(),
+# the install.sh menu, cmd_claude's family chain, or the chat endpoint port scans (§2 rule 1).
+SVG_MODEL="${WORKSPACE_DIR}/models/svg/Unlimited-SVG-Q8_0.gguf"
+SVG_MMPROJ="${WORKSPACE_DIR}/models/svg/mmproj-Unlimited-SVG-2048-F16.gguf"
+SVG_BIN_N="${WORKSPACE_DIR}/bin/llama-server-modchip-svg"
+SVG_PORT="${SVG_PORT:-8790}"
+SVG_PID_FILE="${PID_DIR}/svg_server.pid"
+SVG_LOCK_FILE="${PID_DIR}/svg_server.lock"
+MCP_SVG_CONFIG="${PID_DIR}/mcp_svg.json"
 DEFAULT_MODEL_FILE="${PID_DIR}/default_model"
 
 resolve_default_model() {
@@ -433,8 +443,20 @@ cmd_start() {
 cmd_stop() {
     local stopped=0
     local pids_to_wait=()
-    for pf in "$GATEWAY_PID_FILE" "$SERVER_PID_FILE"; do
+    for pf in "$GATEWAY_PID_FILE" "$SERVER_PID_FILE" "$SVG_PID_FILE"; do
         if [[ -f "$pf" ]]; then
+            if [[ "$pf" == "$SVG_PID_FILE" ]]; then
+                # M1(e): the svg helper is stopped through scripts/svg_helper.py stop,
+                # which is flock-aware and REFUSES to kill a BUSY (mid-trace) helper
+                # without --force. It is never raw-killed here and never matched by
+                # the chat pkill below; a refused stop leaves it running on purpose.
+                if "${PYTHON:-python3}" "${REPO_ROOT}/scripts/svg_helper.py" stop; then
+                    stopped=1
+                else
+                    echo -e "${YELLOW}[!] svg helper refused graceful stop (an agent may be mid-trace); leaving it running. Use './modchip svg stop --force'.${RESET}"
+                fi
+                continue
+            fi
             local pid
             pid="$(cat "$pf" 2>/dev/null || true)"
             if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
@@ -450,7 +472,11 @@ cmd_stop() {
     esc_repo="$(printf '%s' "$REPO_ROOT" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
     local esc_ws
     esc_ws="$(printf '%s' "$WORKSPACE_DIR" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
-    pkill -u "$(id -u)" -f "${esc_ws}/bin/llama-server" 2>/dev/null && stopped=1 || true
+    # M1(e): anchored to the CHAT binary only — 'llama-server-nemotron' followed by a
+    # space (argv continues) or end-of-argv. The old unanchored "…/bin/llama-server"
+    # also matched the svg helper (SIGTERM'ing a mid-trace server) and any shell,
+    # editor or grep whose argv merely *named* such a path.
+    pkill -u "$(id -u)" -f "${esc_ws}/bin/llama-server-nemotron( |\$)" 2>/dev/null && stopped=1 || true
     pkill -u "$(id -u)" -f "(^|/)[Pp]ython[0-9.]* .*${esc_repo}/gateway/sse_gateway\.py" 2>/dev/null && stopped=1 || true
     if [[ "${#pids_to_wait[@]}" -gt 0 ]]; then
         for _ in $(seq 1 20); do
@@ -494,6 +520,14 @@ cmd_status() {
     else
         echo -e "${YELLOW}[OFFLINE]${RESET} No active server detected. Run ${BOLD}./modchip start${RESET} to launch."
     fi
+    # M1(f): the helper's own line — display only; :8790 is deliberately NOT part of
+    # find_any_active_endpoint()/the chat port scans (§2 rule 1: never a chat model).
+    local svg_state="absent"
+    if is_port_up "$SVG_PORT"; then
+        svg_state="$("${PYTHON:-python3}" "${REPO_ROOT}/scripts/svg_helper.py" status 2>/dev/null | awk '{print $4}' || true)"  # line is: "svg helper :<port> <STATE> …"
+        [[ -n "$svg_state" ]] || svg_state="unknown"
+    fi
+    echo -e "${CYAN}SVG helper${RESET} : ${SVG_PORT} ${svg_state}"
 }
 
 ensure_ready_and_running() {
@@ -556,6 +590,44 @@ cmd_quantize() {
     echo -e "${CYAN}[i] Pre-quantized MaxQ v3.2.5 checkpoints (16 GB / 32 GB / 64 GB) are distributed directly on Hugging Face:${RESET}"
     echo -e "    Run ${BOLD}./modchip setup${RESET} to download & verify any Aligned or Abliterated checkpoint."
     echo -e "    For standard GGUF quantization via llama-quantize, install all binaries with ${BOLD}./modchip download-bin --all-tools${RESET}."
+}
+
+cmd_svg() {
+    # M1(c): thin, cwd-independent delegation (REPO_ROOT paths, WORKSPACE_DIR exported)
+    # to scripts/svg_helper.py + scripts/install_svg_helper.sh. Exit codes propagate
+    # verbatim — 75 (RAM gate / identity refusal), 3 (sha mismatch), 4 (allow-list) —
+    # because a refusal must be loud, which is the whole point of this surface.
+    local py="${PYTHON:-python3}"
+    local helper="${REPO_ROOT}/scripts/svg_helper.py"
+    local installer="${REPO_ROOT}/scripts/install_svg_helper.sh"
+    export WORKSPACE_DIR
+    local sub="${1:-help}"
+    [[ $# -gt 0 ]] && shift || true
+    # NOTE M1(g)/step 12: 'install' will also write ${MCP_SVG_CONFIG} for cmd_claude's --mcp-config wiring.
+    case "$sub" in
+        install) exec bash "$installer" --channel local "$@" ;;
+        verify)  exec bash "$installer" --channel local --verify-only "$@" ;;
+        start)   exec "$py" "$helper" start "$@" ;;
+        stop)    exec "$py" "$helper" stop "$@" ;;
+        status)  exec "$py" "$helper" status "$@" ;;
+        run)     exec "$py" "$helper" run "$@" ;;
+        digest)  exec "$py" "$helper" digest "$@" ;;
+        help|-h|--help)
+            echo -e "${BOLD}Usage: ./modchip svg <command> [args]${RESET}  — Unlimited-SVG raster→vector helper on :${SVG_PORT}"
+            echo -e "  install [--force]   Install/verify the local-channel weights into ${WORKSPACE_DIR}/models/svg"
+            echo -e "  verify              sha-verify the local channel only (cheap pre-start check; exit 3 on mismatch)"
+            echo -e "  start [--wait S]    Start the helper server (identity + RAM gate + 2048/0-tile provenance)"
+            echo -e "  stop [--force]        Stop the helper; refuses while an agent holds run/svg_server.lock"
+            echo -e "  status                Print helper lifecycle state + provenance"
+            echo -e "  run <image> [args]    Trace one raster → SVG  (e.g. ./modchip svg run icon.png --json)"
+            echo -e "  digest <svg>          Print the ≤1.5 KB structural digest of an .svg (never the body)"
+            ;;
+        *)
+            echo -e "${YELLOW}[!] Unknown svg subcommand: ${sub}${RESET}" >&2
+            echo -e "    Try: ./modchip svg help" >&2
+            exit 1
+            ;;
+    esac
 }
 
 cmd_claude() {
@@ -829,6 +901,7 @@ case "$SUBCMD" in
     status|info)     cmd_status ;;
     checksums|sha256) cmd_checksums ;;
     tui)             cmd_tui "$@" ;;
+    svg)             cmd_svg "$@" ;;
     -h|--help|help)  cmd_help ;;
     *)
         echo -e "${YELLOW}[!] Unknown command: ${SUBCMD}${RESET}"
