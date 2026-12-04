@@ -1,0 +1,1946 @@
+#!/usr/bin/env python3
+"""
+bench_unlimited_svg.py — Unlimited-SVG pre-processing bake-off / quality gate
+=============================================================================
+Plan item **N13** (ARCHITECTURE_PLAN_unlimited-svg-helper.md §4.1 N13, §5,
+§6.1-§6.5, §7 step 11).  One generator writes BOTH artefacts (N18 the Markdown
+gate report, N19 the JSON): `benchmarks/QUALITY_GATE_UNLIMITED_SVG.md` and
+`benchmarks/results/unlimited_svg_preproc_gate_v1.json`.  Nothing here is
+committed by this script; it only writes the two output files (plus SVG /
+corpus scratch on the dist volume).
+
+WHAT IS BEING SETTLED
+---------------------
+The vendor recipe is a 2048 px SINGLE view (`preproc_image_size=2048`,
+`min_tiles=0`, `max_tiles=0`), which needs the 2-hunk engine patch (N1) to be
+honoured at all: llama.cpp b12604 hard-assigns `image_size=1024` inside the
+deepseekocr case and the tile branch fires on image size alone (F12/F14).  The
+gate measures whether our own conversion + patch actually beats the honest
+"just download a GGUF" baseline, and refuses to ship if it does not.
+
+ARMS — MEASURED LABEL CORRECTION (supersedes the plan's arm table)
+-------------------------------------------------------------------
+The plan's §4.1/§6.2 table says V_A = `sft` and V_A2 = `passthrough`.  That is
+BACKWARDS and the plan's own rationale for it is wrong: the vendor prompt is
+the literal `"<image> SVG:"` because `modeling_unlimitedsvg.py:741` calls
+`format_messages(..., sft_format='plain')` — NOT the deepseek SFT wrapping the
+plan assumed — and that literal is exactly what our `passthrough` template
+renders (`tokenizer.chat_template = "{% for m in messages %}{{m['content']}}{%
+endfor %}"`, read back out of the GGUF).  The plan's names are KEPT, the
+content is corrected:
+
+  V_A   our Q8_0 (passthrough template) + our 2048 mmproj + PATCHED binary
+        -> THE ARTEFACT THAT SHIPS (asserts §6.5 provenance 2048 / 0 tiles)
+  V_A2  our Q8_0 built with `--template sft` + our 2048 mmproj + PATCHED binary
+        -> the plan's hypothesis arm (settles decision 14 by measurement)
+  V_B   markldn Q8_0 + markldn mmproj (1024 tables, no preproc_* keys) +
+        `llama-server-baseline` (pristine b12604) -> 1024 overview + up to 9
+        tiles: the degraded reference path
+  V_C   our Q8_0 + markldn mmproj + baseline binary -> CONDITIONAL arm, run
+        only when the tier-1 verdict would otherwise be FALLBACK_REF or
+        ABORT_CONVERTER; it separates "our TEXT conversion is wrong" from
+        "our mmproj/metadata is wrong"
+
+`model_path` in the JSON is a BASENAME only and every path written into an
+output file is re-anchored to `${WORKSPACE_DIR}` / `${MODCHIP_SVG_DIST}` /
+`${REPO_ROOT}` / `${HOME}` notation (OPSEC, plan §10 finding 2/20).
+
+NOTE ON `sft/Unlimited-SVG-Q8_0-sft.gguf` (the V_A2 input): it is a BENCH
+INPUT ONLY.  It must NEVER be installed into `${WORKSPACE_DIR}/models/svg`
+(the `local` shipping channel); it lives under `${MODCHIP_SVG_DIST}/sft/`.
+
+THE SHIP RULE (§6.3, implemented verbatim by decide())
+-------------------------------------------------------
+Ship V_A (or V_A2, whichever wins) iff, across the corpus:
+  valid_xml == all  AND  truncated == 0  AND  n_image_elems == 0
+  AND mean aspect_err_ink <= mean aspect_err_ink(V_B)
+  AND the §6.5 log check reports image_size=2048 tiles=0 for the shipping arm
+  AND (if a renderer resolved) mean iou_ink >= mean iou_ink(V_B) + 0.02
+  AND (if V_C ran) iou_ink >= iou_ink(V_C) - 0.01
+plus the three clauses: renderer-less -> TIE_TIER1_ONLY (ship iff
+aspect_err_ink <= 0.5 x V_B); failing ONLY the Tier-2 margin -> FALLBACK_REF
+(a LEGITIMATE PASSING OUTCOME, not an error path: it means "the vendor
+premise did not pay off, ship the reference channel"); Tier-1 failure / tiles
+!= 0 / V_C != V_B -> ABORT_CONVERTER.  Only Tier-1 metrics may block (§5).
+
+WHY V_B/V_C DO NOT GO THROUGH `raster_to_svg()`
+------------------------------------------------
+`svg_helper.raster_to_svg()` calls `ensure_svg_server()`, which REFUSES (exit
+75) any server whose log does not say 2048/0 tiles — that guard is the whole
+point of N1 and must stay.  The bake-off nevertheless has to measure the
+degraded 1024-px path, so those two arms drive the SAME building blocks the
+helper uses (`_prepare_raster`, `_post_image`, `_resume`, `_finalize_text`,
+`_check_prefix_tokens`, one resume, same lock, same tidying) with the
+provenance assertion moved to arm startup where it is conditional on the arm.
+V_A/V_A2 run the shipped `raster_to_svg()` unchanged, so the shipping numbers
+come from the shipping code path.
+
+`[3.11]` module: standard library only at import (PIL arrives lazily through
+svg_corpus / svg_fidelity / svg_helper).  No `match`, no 3.12+ syntax.
+
+CLI
+---
+  python3 scripts/bench_unlimited_svg.py \
+      --variants V_A,V_A2,V_B --max-tokens 30000 --image-deadline 1500 \
+      --out benchmarks/results/unlimited_svg_preproc_gate_v1.json \
+      --md benchmarks/QUALITY_GATE_UNLIMITED_SVG.md
+
+  --resume            keep completed variants/images from an existing --out
+  --images a,b,c      subset (stems)
+  --corpus DIR        generated if empty (scripts/svg_corpus.py); if DIR
+                      already holds *.png/*.jpg they are used as-is (photos)
+  --drafter none,ngram-map   V_A only, INFORMATION ONLY (decision 15).
+                      scripts/start_svg_server.sh owns ONE literal argv list
+                      and exposes no extra-args hook (no SVG_EXTRA /
+                      MODCHIP_SVG_EXTRA_ARGS exist), so ngram-map cannot be
+                      measured without writing a second flag list, which N10
+                      forbids.  It is therefore reported as "not measured"
+                      with a TODO instead of duplicated flags.
+
+Environment (all optional; NO path is hard-coded in this file):
+  WORKSPACE_DIR        modchip workspace (bin/llama-server-modchip-svg,
+                       bin/llama-server-baseline, models/svg/)
+  MODCHIP_SVG_DIST     dist volume holding the local channel, ref/, oracle/,
+                       sft/ and the bench scratch (corpus, per-arm workspaces)
+  MODCHIP_SVG_BENCH_DIR  override for the bench scratch root
+  SVG_BENCH_MODEL_LOCAL / SVG_BENCH_MODEL_SFT / SVG_BENCH_MODEL_REF /
+  SVG_BENCH_MMPROJ_LOCAL / SVG_BENCH_MMPROJ_REF /
+  SVG_BENCH_BIN_PATCHED / SVG_BENCH_BIN_BASELINE   per-file overrides
+  SVG_THREADS, MODCHIP_SVG_CORES, MODCHIP_SVG_MIN_FREE_GIB ... honoured by
+  svg_helper / start_svg_server.sh (this script never re-implements them)
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import svg_corpus    # N11: build_corpus()/manifest() — the drawing code stays there
+import svg_fidelity  # N12: Score / resolve_renderer()/score()
+import svg_helper    # N8: raster_to_svg, _post_image, lifecycle, provenance
+
+# --------------------------------------------------------------- constants --
+
+SCHEMA = 1
+GENERATED_BY = "scripts/bench_unlimited_svg.py"
+#: N19's mandatory model_label (docs/RELEASE_PROCEDURE.md Gate 3 row: every
+#: results/*_vXY.json must carry model_label + sanitised model_path).
+MODEL_LABEL = "Unlimited-SVG-Q8_0-2048"
+
+#: vendor F5 max_new_tokens; svg_helper.MODES carries the same 30000.
+DEFAULT_MAX_TOKENS = 30000
+
+#: Per-image wall-clock deadline.  MEASURED on this host: ~25 t/s decode at
+#: -t 4, and ~26 s for the 1061-token prompt (image encode + prefill).  A
+#: 30000-token loop is therefore ~1250 s — a ~20 minute stall, so a deadline
+#: is mandatory (svg_helper's TIMEOUT_S_DEFAULT=900 would truncate a maximal
+#: document).  1500 s = 26 s prompt + 1200 s decode + margin.
+DEFAULT_IMAGE_DEADLINE_S = 1500.0
+
+#: server load wait; the patched build mmaps 3.1 GiB + builds an 18.4 GiB
+#: vision graph (measured ~5 s warm, but page-cache-cold starts are slower)
+DEFAULT_WAIT_READY_S = 300.0
+
+IMAGE_EXTS = (".png", ".jpg", ".jpeg")
+
+#: §6.3 verdict -> process exit code
+VERDICT_EXIT: Dict[str, int] = {
+    "SHIP_LOCAL": 0,
+    "FALLBACK_REF": 10,        # LEGITIMATE PASSING OUTCOME (plan §7 step 11)
+    "ABORT_CONVERTER": 20,
+    "TIE_TIER1_ONLY": 30,
+    "INCOMPLETE_RUN": 75,      # not a §6.3 verdict: the gate is not runnable
+}
+
+#: the rule text that lands verbatim in decision.rule and in the Markdown
+SHIP_RULE = (
+    "§6.3: ship the winning local arm iff, across the corpus, valid_xml == all "
+    "AND truncated == 0 AND n_image_elems == 0 AND mean aspect_err_ink <= mean "
+    "aspect_err_ink(V_B) AND the §6.5 log check reports image_size=2048 "
+    "tiles=0 for the shipping arm AND (renderer resolved) mean iou_ink >= mean "
+    "iou_ink(V_B) + 0.02 AND (V_C ran) iou_ink >= iou_ink(V_C) - 0.01. "
+    "Renderer-less (Tier-2 null for both arms) -> TIE_TIER1_ONLY, ship iff "
+    "aspect_err_ink <= 0.5 x aspect_err_ink(V_B). Failing ONLY the Tier-2 "
+    "margin -> FALLBACK_REF (a legitimate passing outcome: delete N1, pin the "
+    "ref channel). Tier-1 failure, tiles != 0, or V_C != V_B -> "
+    "ABORT_CONVERTER. Paper promotion (M9) only if iou margin >= 0.05 or "
+    "aspect_err_ink improves >= 3x. "
+    "LABEL CORRECTION vs the plan's arm table: the vendor prompt is the literal "
+    "\"<image> SVG:\" (modeling_unlimitedsvg.py:741 uses sft_format='plain'), "
+    "which is what the passthrough template writes, so V_A = passthrough = the "
+    "shipping artefact and V_A2 = --template sft = the hypothesis arm (the "
+    "plan's table has these two swapped); the plan's names are kept."
+)
+
+#: §6.5: the strings svg_helper actually parses (kept in the JSON so the
+#: proof is auditable without reading the code)
+LOG_REGEXES = {
+    "image_size": svg_helper.LOG_IMAGE_RE.pattern,
+    "tiles": svg_helper.LOG_TILES_RE.pattern,
+    "tiles_note": "tiles==0 is proven by the ABSENCE of the preproc_tiles "
+                  "line (mtmd-model.cpp:1410-1413 prints it only when "
+                  "max_tiles > 0); needs -lv 4 (start_svg_server.sh)",
+}
+
+#: prompt-eval / eval timing lines emitted by llama-server's print_timing
+_PROMPT_EVAL_RE = re.compile(r"prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens")
+_EVAL_RE = re.compile(r"(?<!prompt )eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens")
+
+
+def _log(msg: str) -> None:
+    sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+# ------------------------------------------------------------------ paths ---
+
+# --------------------------------------------------------------- the paths --
+# The bench's OWN path model is frozen at import time: run_arm() repoints
+# WORKSPACE_DIR at a per-arm workspace so svg_helper + start_svg_server.sh put
+# their log/pid/lock/prepared files there, and that mutation must never leak
+# back into path resolution or into the published artefacts.
+_ORIG_ROOTS = {
+    "workspace": svg_helper.workspace_dir(),
+    "dist": os.environ.get("MODCHIP_SVG_DIST"),
+    "bench": os.environ.get("MODCHIP_SVG_BENCH_DIR"),
+    "repo": svg_helper.repo_root(),
+    "home": os.path.expanduser("~"),
+}
+
+#: env keys _apply_arm_env() rewrites (and restores after the arm finishes)
+_ARM_ENV_KEYS = ("WORKSPACE_DIR", "SVG_PORT", "SVG_BIN", "SVG_MODEL", "SVG_MMPROJ",
+                 "MODCHIP_SVG_SKIP_VERIFY", "MODCHIP_SVG_IDLE_SEC")
+
+
+def workspace_root() -> str:
+    return _ORIG_ROOTS["workspace"]
+
+
+def dist_root() -> str:
+    env = _ORIG_ROOTS["dist"]
+    if env:
+        return os.path.abspath(env)
+    return os.path.join(workspace_root(), "models", "svg")
+
+
+def repo_root() -> str:
+    return _ORIG_ROOTS["repo"]
+
+
+def bench_root() -> str:
+    env = _ORIG_ROOTS["bench"]
+    if env:
+        return os.path.abspath(env)
+    return os.path.join(dist_root(), "bench")
+
+
+def _known_roots() -> List[Tuple[str, str]]:
+    """(absolute prefix, ${NOTATION}) pairs, longest-first, for re-anchoring."""
+    pairs = [
+        (workspace_root(), "${WORKSPACE_DIR}"),
+        (dist_root(), "${MODCHIP_SVG_DIST}"),
+        (repo_root(), "${REPO_ROOT}"),
+        (_ORIG_ROOTS["home"], "${HOME}"),
+    ]
+    out = []
+    for pfx, note in pairs:
+        try:
+            out.append((os.path.abspath(pfx), note))
+        except (OSError, ValueError):
+            continue
+    out.sort(key=lambda kv: -len(kv[0]))
+    return out
+
+
+def display(path: Any) -> Any:
+    """Re-anchor a host path into ${VAR} notation for the published artefacts.
+    Anything still looking like a private home directory degrades to a
+    basename (OPSEC: preflight_release_check.OPSEC_FORBIDDEN_PATTERNS)."""
+    if not isinstance(path, str) or not path:
+        return path
+    ap = os.path.abspath(path)
+    for pfx, note in _known_roots():
+        if ap == pfx or ap.startswith(pfx + os.sep):
+            return note + ap[len(pfx):].replace(os.sep, "/")
+    if re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+/", ap):
+        return os.path.basename(ap)
+    return ap.replace(os.sep, "/")
+
+
+def _scrub(line: str) -> str:
+    """Strip known host roots out of a log line before publishing it."""
+    out = line
+    for pfx, note in _known_roots():
+        out = out.replace(pfx, note)
+    return out
+
+
+def _local_channel_file(name: str) -> str:
+    """A `local` channel artefact: prefer the INSTALLED copy under
+    ${WORKSPACE_DIR}/models/svg (that is what ships), fall back to the dist
+    build directory."""
+    for base in (os.path.join(workspace_root(), "models", "svg"), dist_root()):
+        p = os.path.join(base, name)
+        if os.path.isfile(p):
+            return p
+    return os.path.join(dist_root(), name)
+
+
+def resolve_files() -> Dict[str, str]:
+    """Every artefact an arm needs, from env with repo/workspace defaults."""
+    ws = workspace_root()
+    dist = dist_root()
+    return {
+        "bin_patched": os.environ.get("SVG_BENCH_BIN_PATCHED")
+        or os.path.join(ws, "bin", "llama-server-modchip-svg"),
+        "bin_baseline": os.environ.get("SVG_BENCH_BIN_BASELINE")
+        or os.path.join(ws, "bin", "llama-server-baseline"),
+        "model_local": os.environ.get("SVG_BENCH_MODEL_LOCAL")
+        or _local_channel_file("Unlimited-SVG-Q8_0.gguf"),
+        "mmproj_local": os.environ.get("SVG_BENCH_MMPROJ_LOCAL")
+        or _local_channel_file("mmproj-Unlimited-SVG-2048-F16.gguf"),
+        # V_A2 input: BENCH ONLY, never installed into models/svg
+        "model_sft": os.environ.get("SVG_BENCH_MODEL_SFT")
+        or os.path.join(dist, "sft", "Unlimited-SVG-Q8_0-sft.gguf"),
+        "model_ref": os.environ.get("SVG_BENCH_MODEL_REF")
+        or os.path.join(dist, "ref", "Unlimited-SVG-Q8_0.gguf"),
+        "mmproj_ref": os.environ.get("SVG_BENCH_MMPROJ_REF")
+        or os.path.join(dist, "ref", "mmproj-Unlimited-SVG-F16.gguf"),
+    }
+
+
+# --------------------------------------------------------------- the arms ---
+#: §6.2 rows (with the measured V_A/V_A2 correction from the module docstring).
+#: `binary`/`model`/`mmproj` are keys into resolve_files().
+VARIANTS: Dict[str, Dict[str, Any]] = {
+    "V_A": {
+        "binary": "bin_patched",
+        "model": "model_local",
+        "mmproj": "mmproj_local",
+        "template": "passthrough",
+        "port": 8790,
+        "shipping": True,
+        "conditional": False,
+        "expect_2048": True,
+        "model_channel": "local",
+        "mmproj_channel": "local",
+        "purpose": "our Q8_0 (passthrough template == the literal vendor "
+                   "prompt) + our 2048 mmproj + patched binary: THE ARTEFACT "
+                   "THAT SHIPS",
+    },
+    "V_A2": {
+        "binary": "bin_patched",
+        "model": "model_sft",
+        "mmproj": "mmproj_local",
+        "template": "sft",
+        "port": 8791,
+        "shipping": True,
+        "conditional": False,
+        "expect_2048": True,
+        "model_channel": None,        # the sft bench artefact is not in N5
+        "mmproj_channel": "local",
+        "purpose": "same 2048 mmproj + patched binary, our Q8_0 converted with "
+                   "--template sft: the plan's hypothesis arm (decision 14)",
+    },
+    "V_B": {
+        "binary": "bin_baseline",
+        "model": "model_ref",
+        "mmproj": "mmproj_ref",
+        "template": "passthrough",
+        "port": 8792,
+        "shipping": False,
+        "conditional": False,
+        "expect_2048": False,
+        "model_channel": "ref",
+        "mmproj_channel": "ref",
+        "purpose": "markldn Q8_0 + markldn mmproj (1024 tables, no preproc_* "
+                   "keys) + pristine b12604: 1024 overview + up to 9 tiles",
+    },
+    "V_C": {
+        "binary": "bin_baseline",
+        "model": "model_local",
+        "mmproj": "mmproj_ref",
+        "template": "passthrough",
+        "port": 8793,
+        "shipping": False,
+        "conditional": True,
+        "expect_2048": False,
+        "model_channel": "local",
+        "mmproj_channel": "ref",
+        "purpose": "our Q8_0 + markldn mmproj + baseline binary: separates "
+                   "'our text conversion is wrong' from 'the mmproj/metadata "
+                   "is wrong' (conditional, §6.2)",
+    },
+}
+
+
+@dataclass
+class ImageRun:
+    """One (arm, corpus image) measurement — the N19 `images[]` row."""
+
+    name: str = ""
+    temp: float = 0.0
+    # ---- Tier-1 (§5: may block) ------------------------------------------
+    valid_xml: bool = False
+    has_close_tag: bool = False
+    truncated: bool = False
+    truncated_by: str = ""          # "" | model | deadline | max_tokens
+    n_image_elems: int = 0
+    n_paths: int = 0
+    aspect_err_ink: Optional[float] = None
+    # ---- Tier-2 (§5: reported, never blocks on its own) ------------------
+    iou_ink: Optional[float] = None
+    mae_luma: Optional[float] = None
+    renderer: str = "none"
+    # ---- cost accounting (for budgeting the next run) --------------------
+    gen_tokens: int = 0
+    wall_s: float = 0.0
+    prompt_tokens: int = 0
+    prompt_eval_s: float = 0.0
+    decode_s: float = 0.0
+    decode_tps: float = 0.0
+    svg_bytes: int = 0
+    svg_sha256: str = ""
+    warnings: List[str] = field(default_factory=list)
+    error: str = ""
+
+    def to_record(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "temp": self.temp,
+            "valid_xml": self.valid_xml,
+            "truncated": self.truncated,
+            "truncated_by": self.truncated_by,
+            "has_close_tag": self.has_close_tag,
+            "n_image_elems": self.n_image_elems,
+            "n_paths": self.n_paths,
+            "aspect_err_ink": self.aspect_err_ink,
+            "iou_ink": self.iou_ink,
+            "mae_luma": self.mae_luma,
+            "renderer": self.renderer,
+            "gen_tokens": self.gen_tokens,
+            "wall_s": self.wall_s,
+            "prompt_tokens": self.prompt_tokens,
+            "prompt_eval_s": self.prompt_eval_s,
+            "decode_s": self.decode_s,
+            "decode_tps": self.decode_tps,
+            "svg_bytes": self.svg_bytes,
+            "svg_sha256": self.svg_sha256,
+            "warnings": list(self.warnings),
+            "error": self.error,
+        }
+
+    @staticmethod
+    def from_record(rec: Dict[str, Any]) -> "ImageRun":
+        keep = {k: v for k, v in rec.items() if k in ImageRun.__dataclass_fields__}
+        return ImageRun(**keep)
+
+
+@dataclass
+class Arm:
+    """§4.1 N13's Arm (variant, binary, model, mmproj, template, tiles, image,
+    temp, score) plus the bookkeeping the JSON/resume path needs.
+    `image`/`tiles` are the §6.5 LOG-DERIVED provenance values."""
+
+    variant: str = ""
+    binary: str = ""
+    model: str = ""
+    mmproj: str = ""
+    template: str = ""
+    tiles: Optional[int] = None
+    image: Optional[int] = None
+    temp: float = 0.0
+    score: Dict[str, ImageRun] = field(default_factory=dict)
+    # ---- bookkeeping -----------------------------------------------------
+    purpose: str = ""
+    shipping: bool = False
+    expect_2048: bool = True
+    port: int = 0
+    port_base: int = 8790
+    workspace: str = ""
+    out_dir: str = ""
+    log_path: str = ""
+    binary_sha256: str = ""
+    model_sha256: str = ""
+    mmproj_sha256: str = ""
+    chat_template: Optional[str] = None
+    manifest_check: str = "not checked"
+    provenance_lines: List[str] = field(default_factory=list)
+    load_s: float = 0.0
+    error: str = ""
+    skipped: str = ""
+    complete: bool = False
+
+    # -- serialisation ----------------------------------------------------
+    def to_record(self) -> Dict[str, Any]:
+        names = sorted(self.score.keys())
+        return {
+            "variant": self.variant,
+            "binary": display(self.binary),
+            "binary_sha256": self.binary_sha256,
+            "model": display(self.model),
+            "model_sha256": self.model_sha256,
+            "mmproj": display(self.mmproj),
+            "mmproj_sha256": self.mmproj_sha256,
+            "template": self.template,
+            "chat_template": self.chat_template,
+            "purpose": self.purpose,
+            "shipping": self.shipping,
+            "image_size": self.image,
+            "tiles": self.tiles,
+            "provenance": {
+                "image_size": self.image,
+                "tiles": self.tiles,
+                "log_lines": list(self.provenance_lines),
+            },
+            "port": self.port,
+            "log_path": display(self.log_path),
+            "load_s": round(self.load_s, 2),
+            "manifest_check": self.manifest_check,
+            "temp": self.temp,
+            "error": self.error,
+            "skipped": self.skipped,
+            "complete": self.complete,
+            "images": [self.score[n].to_record() for n in names],
+        }
+
+    @staticmethod
+    def from_record(rec: Dict[str, Any]) -> "Arm":
+        arm = Arm()
+        arm.variant = str(rec.get("variant", ""))
+        arm.binary = str(rec.get("binary", ""))
+        arm.binary_sha256 = str(rec.get("binary_sha256", ""))
+        arm.model = str(rec.get("model", ""))
+        arm.model_sha256 = str(rec.get("model_sha256", ""))
+        arm.mmproj = str(rec.get("mmproj", ""))
+        arm.mmproj_sha256 = str(rec.get("mmproj_sha256", ""))
+        arm.template = str(rec.get("template", ""))
+        arm.chat_template = rec.get("chat_template")
+        arm.purpose = str(rec.get("purpose", ""))
+        arm.shipping = bool(rec.get("shipping", False))
+        arm.image = rec.get("image_size")
+        arm.tiles = rec.get("tiles")
+        prov = rec.get("provenance") or {}
+        arm.provenance_lines = list(prov.get("log_lines") or [])
+        arm.port = int(rec.get("port") or 0)
+        arm.log_path = str(rec.get("log_path") or "")
+        arm.load_s = float(rec.get("load_s") or 0.0)
+        arm.manifest_check = str(rec.get("manifest_check") or "not checked")
+        arm.temp = float(rec.get("temp", 0.0))
+        arm.error = str(rec.get("error") or "")
+        arm.skipped = str(rec.get("skipped") or "")
+        arm.complete = bool(rec.get("complete", False))
+        for row in rec.get("images") or []:
+            ir = ImageRun.from_record(row)
+            arm.score[ir.name] = ir
+        return arm
+
+    # -- queries ----------------------------------------------------------
+    def values(self, key: str) -> List[Any]:
+        out = []
+        for ir in self.score.values():
+            val = getattr(ir, key, None)
+            if val is not None:
+                out.append(val)
+        return out
+
+    def means(self) -> Dict[str, Any]:
+        runs = list(self.score.values())
+        n = len(runs)
+
+        def _mean(key: str) -> Optional[float]:
+            vals = [getattr(r, key) for r in runs if getattr(r, key) is not None]
+            return (sum(vals) / len(vals)) if vals else None
+
+        return {
+            "n_images": n,
+            "valid_xml": sum(1 for r in runs if r.valid_xml),
+            "truncated": sum(1 for r in runs if r.truncated),
+            "n_image_elems": sum(int(r.n_image_elems or 0) for r in runs),
+            "aspect_err_ink": _mean("aspect_err_ink"),
+            "iou_ink": _mean("iou_ink"),
+            "mae_luma": _mean("mae_luma"),
+            "gen_tokens_total": sum(int(r.gen_tokens or 0) for r in runs),
+            "gen_tokens_mean": _mean("gen_tokens"),
+            "wall_s_mean": _mean("wall_s"),
+            "wall_s_total": sum(float(r.wall_s or 0.0) for r in runs),
+            "prompt_eval_s_mean": _mean("prompt_eval_s"),
+            "decode_tps_mean": _mean("decode_tps"),
+            "load_s": round(self.load_s, 2),
+            "errors": [r.name for r in runs if r.error],
+        }
+
+
+# ------------------------------------------------------------ GGUF helpers --
+
+_GGUF_TYPES = {
+    0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<B",
+    10: "<Q", 11: "<q", 12: "<d",
+}
+
+
+def gguf_string_kv(path: str, key: str, max_bytes: int = 1 << 26) -> Optional[str]:
+    """Read one string KV out of a GGUF header (stdlib; best effort, returns
+    None on any surprise).  Used only to RECORD the chat template an arm
+    really carries, so the V_A/V_A2 labels cannot drift silently."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            f.read(4)
+            n_tensors = int.from_bytes(f.read(8), "little")
+            n_kv = int.from_bytes(f.read(8), "little")
+
+            def read(t: int) -> Any:
+                if t == 8:                      # string
+                    n = int.from_bytes(f.read(8), "little")
+                    return f.read(n).decode("utf-8", "replace")
+                if t == 9:                      # array
+                    at = int.from_bytes(f.read(4), "little")
+                    cnt = int.from_bytes(f.read(8), "little")
+                    return [read(at) for _ in range(cnt)]
+                fmt = _GGUF_TYPES.get(t)
+                if fmt is None:
+                    raise ValueError("gguf type %d" % t)
+                size = 4 if t in (6,) else 8 if t in (12,) else int(
+                    {"<B": 1, "<b": 1, "<H": 2, "<h": 2, "<I": 4, "<i": 4,
+                     "<Q": 8, "<q": 8}.get(fmt, 1))
+                return f.read(size)
+
+            for _ in range(n_kv):
+                k = read(8)
+                t = int.from_bytes(f.read(4), "little")
+                v = read(t)
+                if k == key and isinstance(v, str):
+                    return v
+                if f.tell() > max_bytes:
+                    return None
+            return None
+    except (OSError, ValueError, MemoryError):
+        return None
+
+
+def _sha256_file(path: str, cache: Dict[str, str]) -> str:
+    if path in cache:
+        return cache[path]
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    cache[path] = h.hexdigest()
+    return cache[path]
+
+
+def load_manifest() -> Dict[str, Any]:
+    try:
+        with open(svg_helper.manifest_path(), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def manifest_check(arm: Arm, manifest: Dict[str, Any],
+                   chans: Dict[str, Optional[str]]) -> str:
+    """Verify an arm's artefacts against scripts/svg_helper_manifest.json.
+    The bake-off must not measure a file nothing pins, and it must not
+    silently measure the WRONG channel: both channels ship a file called
+    `Unlimited-SVG-Q8_0.gguf`, so the expected channel is stated per file
+    (`local` for our conversion, `ref` for markldn) and a hash that matches
+    another channel's pin is a MISMATCH."""
+    chans_doc = (manifest.get("channels") or {})
+    by_channel: Dict[str, Dict[str, str]] = {}
+    for name in ("local", "ref"):
+        by_channel[name] = {os.path.basename(str(e.get("file", ""))):
+                            str(e.get("sha256", ""))
+                            for e in ((chans_doc.get(name) or {}).get("files") or [])}
+    problems, checked = [], 0
+    for role, path, digest in (("model", arm.model, arm.model_sha256),
+                               ("mmproj", arm.mmproj, arm.mmproj_sha256)):
+        channel = chans.get(role)
+        if not channel:
+            continue                       # e.g. the sft bench artefact: unpinned
+        base = os.path.basename(path)
+        pin = by_channel.get(channel, {}).get(base)
+        if pin is None:
+            continue                       # the manifest does not describe it
+        checked += 1
+        if not digest:
+            problems.append("%s %s: no hash computed" % (role, base))
+        elif digest != pin:
+            other = [c for c in by_channel if by_channel[c].get(base) == digest]
+            problems.append("%s %s: sha %s != the '%s' channel pin %s%s"
+                            % (role, base, digest[:12], channel, pin[:12],
+                               " (it IS the %s channel's file!)" % "/".join(other)
+                               if other else ""))
+    if problems:
+        return "MISMATCH: " + "; ".join(problems)
+    return ("ok (%d artefact(s) matched their manifest pin)" % checked
+            if checked else "not pinned (bench-only artefact)")
+
+
+# ---------------------------------------------------------------- logging --
+
+class LogCursor:
+    """Byte cursor into an arm's server log, so the timing of ONE image
+    request can be attributed to that request."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.pos = 0
+        self.reset()
+
+    def reset(self) -> None:
+        try:
+            self.pos = os.path.getsize(self.path)
+        except OSError:
+            self.pos = 0
+
+    def take(self) -> str:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read()
+                self.pos = f.tell()
+        except OSError:
+            return ""
+        return data.decode("utf-8", "replace")
+
+
+def parse_timings(text: str) -> Dict[str, float]:
+    """Sum print_timing prompt/eval lines found in `text` (a resumed document
+    produces two of each: the initial pass and the single resume pass)."""
+    out = {"prompt_eval_s": 0.0, "decode_s": 0.0, "prompt_tokens": 0, "decode_tokens": 0}
+    for ms, tok in _PROMPT_EVAL_RE.findall(text):
+        out["prompt_eval_s"] += float(ms) / 1000.0
+        out["prompt_tokens"] += int(tok)
+    for ms, tok in _EVAL_RE.findall(text):
+        out["decode_s"] += float(ms) / 1000.0
+        out["decode_tokens"] += int(tok)
+    return out
+
+
+def provenance_lines(text: str, limit: int = 4) -> List[str]:
+    out = []
+    for line in text.splitlines():
+        if "image_size" in line or "preproc_tiles" in line:
+            out.append(_scrub(line.strip())[:200])
+    return out[-limit:]
+
+
+# ------------------------------------------------------------ corpus I/O ---
+
+@dataclass
+class CorpusImage:
+    name: str
+    path: str
+
+
+def ensure_corpus(dirpath: str, size: int, only: Optional[List[str]],
+                  rebuild: bool = False) -> List[CorpusImage]:
+    """§6.1 corpus. An empty (or absent) DIR gets the six deterministic images
+    from scripts/svg_corpus.py (that module owns the drawing code — never
+    duplicated here). A DIR that already holds *.png/*.jpg is used as-is,
+    which is how real photos join the gate without code changes."""
+    exists = []
+    if os.path.isdir(dirpath) and not rebuild:
+        for entry in sorted(os.listdir(dirpath)):
+            if entry.lower().endswith(IMAGE_EXTS):
+                exists.append(os.path.join(dirpath, entry))
+    if not exists:
+        try:
+            paths = svg_corpus.build_corpus(dirpath, size=size)
+        except ImportError as exc:
+            raise SystemExit("[!] corpus %s is empty and the synthetic corpus "
+                             "cannot be generated without Pillow (%s)"
+                             % (display(dirpath), exc))
+        exists = [str(p) for p in paths]
+    imgs = [CorpusImage(name=os.path.splitext(os.path.basename(p))[0], path=p)
+            for p in sorted(exists)]
+    if only:
+        have = {c.name for c in imgs}
+        missing = [n for n in only if n not in have]
+        if missing:
+            raise SystemExit(
+                "[!] --images names not present in the corpus: %s\n    corpus "
+                "%s has: %s" % (", ".join(missing), display(dirpath),
+                                ", ".join(sorted(have))))
+        imgs = [c for c in imgs if c.name in set(only)]
+    if not imgs:
+        raise SystemExit("[!] corpus %s is empty and PIL is unavailable to "
+                         "generate it" % display(dirpath))
+    return imgs
+
+
+def corpus_manifest(imgs: List[CorpusImage]) -> List[Dict[str, Any]]:
+    try:
+        return svg_corpus.manifest([c.path for c in imgs])
+    except Exception as exc:  # PIL missing: the row set stays, the geometry goes
+        _log("corpus manifest unavailable (%s)" % exc)
+        return [{"name": c.name, "sha256": _sha256_file(c.path, {}),
+                 "ink_bbox": None, "aspect": None} for c in imgs]
+
+
+# ------------------------------------------------------------- generation --
+
+@dataclass
+class Gen:
+    """The bits of svg_helper.SvgResult the bench needs, from either path."""
+    path: str = ""
+    gen_tokens: int = 0
+    wall_s: float = 0.0
+    warnings: List[str] = field(default_factory=list)
+    ok: bool = False
+    svg_bytes: int = 0
+    sha256: str = ""
+
+
+def _generate_degraded(arm: Arm, image_path: str, out_path: str, *,
+                       mode: str, temperature: float, max_tokens: int,
+                       timeout_s: float, seed: Optional[int]) -> Gen:
+    """One trace for the 1024-px arms (V_B/V_C), built out of the SAME
+    svg_helper primitives raster_to_svg() uses — but WITHOUT its
+    ensure_svg_server() provenance refusal, which by design will not start a
+    server that is not 2048/0-tiles (that guard is what the bake-off is
+    measuring against, so it cannot also gate the measurement)."""
+    _ = mode
+    t0 = time.monotonic()
+    deadline = t0 + float(timeout_s)
+    warnings: List[str] = []
+    work_dir = os.path.join(svg_helper.pid_dir(), "prepared")
+    prepared = svg_helper._prepare_raster(image_path, work_dir=work_dir)
+    os.makedirs(svg_helper.pid_dir(), exist_ok=True)
+    lock_fd = os.open(svg_helper.lock_file(), os.O_RDWR | os.O_CREAT, 0o644)
+    collected: List[str] = []
+    aborted = ""
+    resume_used = False
+    gen_tokens = 0
+    text = ""
+    try:
+        try:
+            text, gen_tokens, usage = svg_helper._post_image(
+                svg_helper.TEXT_AFTER_IMAGE, prepared, max_tokens=max_tokens,
+                temperature=float(temperature), deadline=deadline, seed=seed,
+                p=arm.port, on_chunk=collected.append)
+            svg_helper._check_prefix_tokens(usage, warnings)
+        except svg_helper.StreamAbort as exc:
+            aborted = "timeout" if "deadline" in str(exc) else "stream_error"
+        if not aborted and "</svg>" not in text.lower() and time.monotonic() < deadline:
+            try:
+                cont, cont_tokens = svg_helper._resume(
+                    text, prepared, deadline=deadline, temperature=float(temperature),
+                    max_tokens=max_tokens, seed=seed, on_chunk=collected.append)
+                gen_tokens += cont_tokens
+                text = text + cont
+            except svg_helper.StreamAbort as exc:
+                aborted = ("resume_timeout" if "deadline" in str(exc)
+                           else "resume_stream_error")
+            resume_used = True
+        if aborted:
+            warnings.append(aborted)
+            text = "".join(collected)          # keep the PARTIAL document
+        final_text, rep, extra = svg_helper._finalize_text(text, True)
+        warnings.extend(extra)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+    if not final_text.strip():
+        return Gen(gen_tokens=gen_tokens, wall_s=time.monotonic() - t0,
+                   warnings=warnings, ok=False)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    sha = hashlib.sha256(final_text.encode("utf-8")).hexdigest()
+    tmp = "%s.tmp-%d" % (out_path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(final_text)
+    os.replace(tmp, out_path)
+    if resume_used:
+        warnings.append("resume_used")
+    return Gen(path=out_path, gen_tokens=int(gen_tokens),
+               wall_s=time.monotonic() - t0, warnings=warnings,
+               ok=bool(rep.valid and not aborted),
+               svg_bytes=os.path.getsize(out_path), sha256=sha)
+
+
+def generate_one(arm: Arm, img: CorpusImage, max_tokens: int, temp: float,
+                 deadline_s: float, mode: str, seed: Optional[int]) -> Gen:
+    """Shipping arms go through the SHIPPED path (svg_helper.raster_to_svg);
+    degraded arms go through the equivalent primitive call."""
+    out_path = os.path.join(arm.out_dir, "%s.svg" % img.name)
+    if arm.expect_2048:
+        res = svg_helper.raster_to_svg(
+            img.path, out_path, mode=mode, temperature=temp,
+            max_tokens=max_tokens, timeout_s=deadline_s, seed=seed)
+        return Gen(path=res.path, gen_tokens=res.gen_tokens,
+                   wall_s=res.wall_ms / 1000.0, warnings=list(res.warnings),
+                   ok=res.ok, svg_bytes=res.bytes, sha256=res.sha256)
+    return _generate_degraded(arm, img.path, out_path, mode=mode,
+                              temperature=temp, max_tokens=max_tokens,
+                              timeout_s=deadline_s, seed=seed)
+
+
+# ------------------------------------------------------------- lifecycle ---
+
+def _apply_arm_env(arm: Arm) -> None:
+    """Point svg_helper AND scripts/start_svg_server.sh (the ONE flag list) at
+    this arm.  Everything else (cores, threads, ctx, marker, RAM floor) keeps
+    coming from the environment / the script's own defaults.  The bench's own
+    path model (_ORIG_ROOTS) is frozen, so this mutation cannot leak."""
+    os.environ["WORKSPACE_DIR"] = arm.workspace
+    os.environ["SVG_PORT"] = str(arm.port)
+    os.environ["SVG_BIN"] = arm.binary
+    os.environ["SVG_MODEL"] = arm.model
+    os.environ["SVG_MMPROJ"] = arm.mmproj
+    # The bench verifies its OWN channel (manifest_check() + sha256 in the
+    # JSON); start_svg_server.sh's local-channel gate would hash 3.9 GiB twice.
+    os.environ["MODCHIP_SVG_SKIP_VERIFY"] = "1"
+    # the idle reaper must not unload a server between corpus images
+    os.environ.setdefault("MODCHIP_SVG_IDLE_SEC", "7200")
+
+
+def _wait_ready(arm: Arm, wait_s: float) -> Dict[str, Any]:
+    """Like svg_helper._wait_ready, but the provenance line is RECORDED rather
+    than asserted (the arms differ in resolution by design).  Identity is
+    still asserted through assert_server_identity(): a foreign server on the
+    arm's port is a refusal, never a measurement."""
+    deadline = time.monotonic() + float(wait_s)
+    while time.monotonic() < deadline:
+        pid = svg_helper.read_pid(svg_helper.pid_file())
+        if pid is None or not svg_helper.is_pid_alive(pid):
+            raise svg_helper.HelperError(
+                "svg server for %s exited during start (see %s)"
+                % (arm.variant, display(arm.log_path)), 75)
+        if svg_helper.is_port_up(arm.port):
+            try:
+                svg_helper.assert_server_identity(arm.port)
+            except svg_helper.HelperError as exc:
+                msg = str(exc)
+                if "HTTP 5" in msg or "HTTP 0" in msg:
+                    time.sleep(0.5)      # bound but still loading
+                    continue
+                raise
+            prov = svg_helper.read_provenance(arm.log_path)
+            if prov["image_size"] is not None:
+                return prov
+        time.sleep(0.5)
+    raise svg_helper.HelperError(
+        "svg server for %s not ready within %.0f s (see %s)"
+        % (arm.variant, wait_s, display(arm.log_path)), 75)
+
+
+def start_arm_server(arm: Arm, wait_s: float) -> Dict[str, Any]:
+    """Bring up this arm's server through scripts/start_svg_server.sh (reuses
+    svg_helper._launch_server: same log redirection, same pid file, same
+    argv — no flag list here)."""
+    if svg_helper.is_port_up(arm.port):
+        svg_helper.stop_svg_server(force=True)      # our own stale pid file?
+        if svg_helper.is_port_up(arm.port):
+            svg_helper.assert_server_identity(arm.port)  # refuses a foreign id
+            raise svg_helper.HelperError(
+                "port %d is up with our alias but no pid file we own — refusing "
+                "to reuse it (kill it or pick another port)" % arm.port, 75)
+    free = svg_helper.mem_available_gib()
+    floor = svg_helper.min_free_gib()
+    if free < floor:
+        raise svg_helper.HelperError(
+            "RAM gate: MemAvailable %.2f GiB < %.2f GiB (MODCHIP_SVG_MIN_FREE_GIB)"
+            % (free, floor), 75)
+    svg_helper._check_binary()
+    t0 = time.monotonic()
+    svg_helper._launch_server()
+    prov = _wait_ready(arm, wait_s)
+    arm.load_s = time.monotonic() - t0
+    return prov
+
+
+def stop_arm_server(arm: Arm) -> None:
+    try:
+        svg_helper.stop_svg_server(force=True)
+    except Exception as exc:  # never let teardown mask a measurement
+        _log("%s: server stop failed: %s" % (arm.variant, exc))
+
+
+# ------------------------------------------------------------------ run ---
+
+def make_arm(variant: str, files: Dict[str, str], temp: float) -> Arm:
+    spec = VARIANTS[variant]
+    arm = Arm()
+    arm.variant = variant
+    arm.binary = files[spec["binary"]]
+    arm.model = files[spec["model"]]
+    arm.mmproj = files[spec["mmproj"]]
+    arm.template = str(spec["template"])
+    arm.purpose = str(spec["purpose"])
+    arm.shipping = bool(spec["shipping"])
+    arm.expect_2048 = bool(spec["expect_2048"])
+    arm.port = int(spec["port"])
+    arm.temp = float(temp)
+    root = os.path.join(bench_root(), variant)
+    arm.workspace = os.path.join(root, "ws")
+    arm.out_dir = os.path.join(root, "svg")
+    arm.log_path = os.path.join(arm.workspace, "logs", "svg_server.log")
+    os.makedirs(arm.out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(arm.log_path), exist_ok=True)
+    return arm
+
+
+def arm_missing_files(arm: Arm) -> List[str]:
+    return [display(p) for p in (arm.binary, arm.model, arm.mmproj)
+            if not os.path.isfile(p)]
+
+
+def run_arm(arm: Arm, images: List[CorpusImage], *, gate: "Gate",
+            max_tokens: int = DEFAULT_MAX_TOKENS,
+            deadline_s: float = DEFAULT_IMAGE_DEADLINE_S,
+            renderer: str = "auto", mode: str = "icon",
+            seed: Optional[int] = None, wait_s: float = DEFAULT_WAIT_READY_S,
+            log: Callable[[str], None] = _log) -> Arm:
+    """Start this arm's server, trace every pending corpus image, score it,
+    save the gate JSON after EVERY image, tear the server down."""
+    todo = [c for c in images
+            if c.name not in arm.score or arm.score[c.name].error]
+    if not todo:
+        arm.complete = True
+        return arm
+    saved_env = {k: os.environ.get(k) for k in _ARM_ENV_KEYS}
+    try:
+        return _run_arm_inner(arm, todo, gate=gate, max_tokens=max_tokens,
+                              deadline_s=deadline_s, renderer=renderer, mode=mode,
+                              seed=seed, wait_s=wait_s, log=log)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
+                   max_tokens: int, deadline_s: float, renderer: str, mode: str,
+                   seed: Optional[int], wait_s: float,
+                   log: Callable[[str], None]) -> Arm:
+    """Body of run_arm(), with the environment save/restore handled outside."""
+    missing = arm_missing_files(arm)
+    if missing:
+        arm.error = "missing artefact(s): %s" % ", ".join(missing)
+        log("%s: %s" % (arm.variant, arm.error))
+        return arm
+    _apply_arm_env(arm)
+    cache: Dict[str, str] = gate.sha_cache
+    try:
+        arm.binary_sha256 = _sha256_file(arm.binary, cache)
+        arm.model_sha256 = _sha256_file(arm.model, cache)
+        arm.mmproj_sha256 = _sha256_file(arm.mmproj, cache)
+        arm.chat_template = gguf_string_kv(arm.model, "tokenizer.chat_template")
+        arm.manifest_check = manifest_check(arm, gate.manifest, {
+            "model": VARIANTS[arm.variant].get("model_channel"),
+            "mmproj": VARIANTS[arm.variant].get("mmproj_channel"),
+        })
+        if arm.manifest_check.startswith("MISMATCH"):
+            arm.error = "manifest verification failed: %s" % arm.manifest_check
+            log("[!] %s: %s" % (arm.variant, arm.error))
+            return arm
+        log("%s: starting %s on :%d (model %s, mmproj %s)"
+            % (arm.variant, display(arm.binary), arm.port,
+               os.path.basename(arm.model), os.path.basename(arm.mmproj)))
+        cursor = LogCursor(arm.log_path)
+        cursor.reset()
+        prov = start_arm_server(arm, wait_s)
+        arm.image = prov["image_size"]
+        arm.tiles = prov["tiles"]
+        arm.provenance_lines = provenance_lines(cursor.take())
+        log("%s: READY in %.1f s — log says image_size=%s tiles=%s"
+            % (arm.variant, arm.load_s, arm.image, arm.tiles))
+        if arm.expect_2048:
+            # the shipping guard, asserted for the shipping arms only
+            svg_helper.assert_provenance(arm.log_path)
+        try:
+            for img in todo:
+                cursor.reset()
+                t0 = time.monotonic()
+                run = ImageRun(name=img.name, temp=arm.temp)
+                try:
+                    gen = generate_one(arm, img, max_tokens, arm.temp,
+                                       deadline_s, mode, seed)
+                except svg_helper.HelperError as exc:
+                    run.error = "%s" % exc
+                    run.wall_s = time.monotonic() - t0
+                    arm.score[img.name] = run
+                    gate.save()
+                    log("%s/%s: ERROR %s" % (arm.variant, img.name, exc))
+                    break
+                wall_s = time.monotonic() - t0
+                timings = parse_timings(cursor.take())
+                if gen.path and os.path.isfile(gen.path):
+                    sc = svg_fidelity.score(img.path, gen.path,
+                                             renderer=renderer,
+                                             gen_tokens=gen.gen_tokens,
+                                             wall_s=wall_s)
+                    run.valid_xml = bool(sc.valid_xml)
+                    run.has_close_tag = bool(sc.has_close)
+                    run.n_image_elems = int(sc.n_image_elems)
+                    run.n_paths = int(sc.n_paths)
+                    run.aspect_err_ink = sc.aspect_err_ink
+                    run.iou_ink = sc.iou_ink
+                    run.mae_luma = sc.mae_luma
+                    run.renderer = sc.renderer
+                    run.svg_bytes = int(gen.svg_bytes or os.path.getsize(gen.path))
+                    run.svg_sha256 = gen.sha256
+                run.gen_tokens = int(gen.gen_tokens)
+                run.wall_s = round(wall_s, 2)
+                run.warnings = list(gen.warnings)
+                run.prompt_tokens = int(timings.get("prompt_tokens", 0))
+                run.prompt_eval_s = round(float(timings.get("prompt_eval_s", 0.0)), 2)
+                run.decode_s = round(float(timings.get("decode_s", 0.0)), 2)
+                if run.decode_s > 0 and timings.get("decode_tokens"):
+                    run.decode_tps = round(timings["decode_tokens"] / run.decode_s, 2)
+                # truncated: the toolkit's own verdict first, then the budget
+                run.truncated = ("truncated" in gen.warnings) or (not run.has_close_tag)
+                if run.truncated:
+                    if "timeout" in " ".join(gen.warnings):
+                        run.truncated_by = "deadline"
+                    elif max_tokens and run.gen_tokens >= max_tokens:
+                        run.truncated_by = "max_tokens"
+                    else:
+                        run.truncated_by = "model"
+                arm.score[img.name] = run
+                gate.save()
+                log("%s/%s: valid=%s trunc=%s aerr=%s iou=%s tok=%d wall=%.1fs "
+                    "(prompt %.1fs, decode %.2f t/s)"
+                    % (arm.variant, img.name, run.valid_xml, run.truncated,
+                       _fmt(run.aspect_err_ink), _fmt(run.iou_ink), run.gen_tokens,
+                       run.wall_s, run.prompt_eval_s, run.decode_tps))
+        finally:
+            stop_arm_server(arm)
+        arm.complete = all(c.name in arm.score and not arm.score[c.name].error
+                           for c in gate.images)
+    except svg_helper.HelperError as exc:
+        arm.error = str(exc)
+        log("[!] %s: %s" % (arm.variant, exc))
+        stop_arm_server(arm)
+    except KeyboardInterrupt:
+        stop_arm_server(arm)
+        raise
+    return arm
+
+
+# --------------------------------------------------------------- decision --
+
+@dataclass
+class Decision:
+    verdict: str = "INCOMPLETE_RUN"
+    exit_code: int = VERDICT_EXIT["INCOMPLETE_RUN"]
+    passed: bool = False
+    rule: str = SHIP_RULE
+    reasons: List[str] = field(default_factory=list)
+    winner: str = ""
+    tier1_pass: bool = False
+    tier2_measured: bool = False
+    paper_promotion: bool = False
+    detail: Dict[str, Any] = field(default_factory=dict)
+
+    def to_record(self) -> Dict[str, Any]:
+        return {
+            "rule": self.rule,
+            "passed": self.passed,
+            "verdict": self.verdict,
+            "exit_code": self.exit_code,
+            "winner": self.winner,
+            "tier1_pass": self.tier1_pass,
+            "tier2_measured": self.tier2_measured,
+            "paper_promotion": self.paper_promotion,
+            "reasons": list(self.reasons),
+            "detail": self.detail,
+        }
+
+
+def _fmt(v: Optional[float], nd: int = 4) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, float):
+        return ("%.*f" % (nd, v)).rstrip("0").rstrip(".") or "0"
+    return str(v)
+
+
+def tier1_failures(arm: Arm) -> List[str]:
+    """§5 Tier-1 blockers + the §6.5 log check, per arm (empty list = pass)."""
+    out: List[str] = []
+    if arm.error:
+        out.append("%s: arm error: %s" % (arm.variant, arm.error))
+    runs = list(arm.score.values())
+    if not runs:
+        out.append("%s: no images measured" % arm.variant)
+        return out
+    bad_valid = [r.name for r in runs if not r.valid_xml]
+    if bad_valid:
+        out.append("%s: valid_xml false on %s" % (arm.variant, ", ".join(bad_valid)))
+    trunc = [r.name for r in runs if r.truncated]
+    if trunc:
+        out.append("%s: truncated != 0 on %s" % (arm.variant, ", ".join(trunc)))
+    imgs = [r.name for r in runs if r.n_image_elems]
+    if imgs:
+        out.append("%s: n_image_elems > 0 on %s" % (arm.variant, ", ".join(imgs)))
+    if arm.expect_2048 and (arm.image != 2048 or (arm.tiles or 0) != 0):
+        out.append("%s: §6.5 log check failed (image_size=%s tiles=%s, want "
+                   "2048/0)" % (arm.variant, arm.image, arm.tiles))
+    return out
+
+
+def _mean_of(arm: Arm, key: str) -> Optional[float]:
+    vals = arm.values(key)
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def _iou_measurable(arm: Arm) -> bool:
+    return bool(arm.values("iou_ink"))
+
+
+def _vc_differs_from_vb(vc: Arm, vb: Arm) -> Optional[str]:
+    """§6.3's `V_C != V_B`.  AMBIGUITY: the plan does not define "!=", so it is
+    read as "the mixed arm does not behave like the reference arm", evaluated
+    as (i) a different Tier-1 outcome, or (ii) when iou_ink is measurable for
+    both, |mean iou(V_C) - mean iou(V_B)| > 0.05 (the plan's own granularity
+    for a meaningful iou difference, §6.3 paper-promotion row).  Equal Tier-1
+    outcomes with an unmeasurable iou stay "equal" (no evidence to the
+    contrary)."""
+    vc_pass = not tier1_failures(vc)
+    vb_pass = not tier1_failures(vb)
+    if vc_pass != vb_pass:
+        return ("Tier-1 outcome differs (V_C %s, V_B %s)"
+                % ("pass" if vc_pass else "fail", "pass" if vb_pass else "fail"))
+    i_c, i_b = _mean_of(vc, "iou_ink"), _mean_of(vb, "iou_ink")
+    if i_c is not None and i_b is not None and abs(i_c - i_b) > 0.05:
+        return ("mean iou_ink differs by %s (> 0.05): V_C %s vs V_B %s"
+                % (_fmt(abs(i_c - i_b)), _fmt(i_c), _fmt(i_b)))
+    return None
+
+
+def _pick_winner(cands: List[Arm]) -> Arm:
+    """Ship V_A (or V_A2, whichever wins): better mean aspect_err_ink first
+    (Tier-1 discriminator), better mean iou_ink as the tie-break, and V_A on a
+    dead tie (it is the artefact that ships)."""
+    def key(arm: Arm) -> Tuple[float, float, int]:
+        a = _mean_of(arm, "aspect_err_ink")
+        i = _mean_of(arm, "iou_ink")
+        return (a if a is not None else float("inf"),
+                -i if i is not None else 0.0,
+                0 if arm.variant == "V_A" else 1)
+    return sorted(cands, key=key)[0]
+
+
+def decide(arms: Dict[str, Arm]) -> Decision:
+    """§6.3 verbatim (see SHIP_RULE).  FALLBACK_REF is a LEGITIMATE PASSING
+    OUTCOME, not an error path: it says the vendor premise did not pay off and
+    the reference channel is the honest artefact to ship."""
+    det: Dict[str, Any] = {}
+
+    def verdict(name: str, reasons: List[str], passed: bool, **kw: Any) -> Decision:
+        d = Decision(verdict=name, exit_code=VERDICT_EXIT[name], passed=passed,
+                     reasons=reasons, winner=kw.pop("winner", ""),
+                     tier1_pass=kw.pop("tier1_pass", False),
+                     tier2_measured=kw.pop("tier2_measured", False),
+                     paper_promotion=kw.pop("paper_promotion", False),
+                     detail=kw)
+        d.detail.update(det)
+        return d
+
+    vb = arms.get("V_B")
+    locals_ = [a for a in (arms.get("V_A"), arms.get("V_A2"))
+               if a is not None and a.score]
+    if vb is None or not vb.score or not locals_:
+        return verdict("INCOMPLETE_RUN",
+                       ["V_B and at least one of V_A/V_A2 with at least one "
+                        "measured image are required before §6.3 can be "
+                        "evaluated (have: %s)"
+                        % ", ".join(sorted(k for k, v in arms.items() if v.score))],
+                       False)
+    if vb.error:
+        return verdict("INCOMPLETE_RUN", ["V_B arm error: %s" % vb.error], False)
+
+    # ---- Tier-1 (may block) ---------------------------------------------
+    per_arm: Dict[str, List[str]] = {}
+    for a in locals_:
+        per_arm[a.variant] = tier1_failures(a)
+    aerr_b = _mean_of(vb, "aspect_err_ink")
+    aspect_notes: Dict[str, Any] = {}
+    aspect_fails: Dict[str, List[str]] = {}
+    cands: List[Arm] = []
+    for a in locals_:
+        fails = list(per_arm[a.variant])
+        aerr = _mean_of(a, "aspect_err_ink")
+        ratio = (aerr / aerr_b) if (aerr is not None and aerr_b) else None
+        note = {
+            "aspect_err_ink": aerr, "vs_vb": ratio,
+            "iou_ink": _mean_of(a, "iou_ink"),
+            "aspect_err_ink_exceeds_vb": bool(
+                aerr is not None and aerr_b is not None and aerr > aerr_b),
+        }
+        aspect_notes[a.variant] = note
+        if aerr is None or aerr_b is None:
+            msg = ("%s: aspect_err_ink not measurable (mean %s, V_B %s) — the "
+                   "Tier-1 discriminator cannot be evaluated"
+                   % (a.variant, _fmt(aerr), _fmt(aerr_b)))
+            fails.append(msg)
+            aspect_fails[a.variant] = [msg]
+        elif aerr > aerr_b:
+            msg = ("%s: mean aspect_err_ink %s > mean aspect_err_ink(V_B) %s"
+                   % (a.variant, _fmt(aerr), _fmt(aerr_b)))
+            fails.append(msg)
+            aspect_fails[a.variant] = [msg]
+        if not fails:
+            cands.append(a)
+    det["tier1"] = per_arm
+    det["aspect_vs_vb"] = aspect_notes
+    det["aspect_err_ink_vb"] = aerr_b
+    if not cands:
+        reasons = ([x for a in locals_ for x in per_arm[a.variant]]
+                   + [x for a in locals_ for x in aspect_fails.get(a.variant, [])])
+        reasons.append("Tier-1 failure (incl. the aspect_err_ink <= V_B and the "
+                       "image_size=2048/tiles=0 log checks) -> our "
+                       "conversion/patch is wrong; fix N3/N1, do not ship")
+        return verdict("ABORT_CONVERTER", reasons, False, tier1_pass=False)
+
+    winner = _pick_winner(cands)
+    aerr_w = _mean_of(winner, "aspect_err_ink")
+
+    # ---- Tier-2 (the margin decides SHIP vs FALLBACK_REF) ----------------
+    tier2 = _iou_measurable(winner) and _iou_measurable(vb)
+    if not tier2:
+        # renderer-less (Tier-2 null for BOTH arms): TIE_TIER1_ONLY
+        ship_ok = aerr_w is not None and aerr_b is not None and aerr_w <= 0.5 * aerr_b
+        rend = next((r.renderer for r in winner.score.values()), "none")
+        reasons = [
+            "renderer=%s: Tier-2 (iou_ink/mae_luma) unmeasured for both arms -> "
+            "TIE_TIER1_ONLY (fidelity: unmeasured)" % rend,
+            "ship iff aspect_err_ink(%s)=%s <= 0.5 x aspect_err_ink(V_B)=%s -> %s"
+            % (winner.variant, _fmt(aerr_w), _fmt(aerr_b),
+               "SHIP on Tier-1 evidence" if ship_ok else "do NOT ship on Tier-1 alone"),
+        ]
+        return verdict("TIE_TIER1_ONLY", reasons, bool(ship_ok),
+                       winner=winner.variant, tier1_pass=True,
+                       tier2_measured=False,
+                       aspect_ratio=aerr_w / aerr_b if aerr_b else None)
+
+    iou_w = _mean_of(winner, "iou_ink")
+    iou_b = _mean_of(vb, "iou_ink")
+    margin_ok = iou_w is not None and iou_b is not None and iou_w >= iou_b + 0.02
+    det["iou_margin"] = (None if (iou_w is None or iou_b is None) else iou_w - iou_b)
+
+    # ---- V_C cross-check (conditional arm) ------------------------------
+    vc = arms.get("V_C")
+    if vc is not None and vc.score:
+        diff = _vc_differs_from_vb(vc, vb)
+        iou_c = _mean_of(vc, "iou_ink")
+        det["v_c"] = {"iou_ink": iou_c, "tier1_pass": not tier1_failures(vc),
+                      "differs_from_vb": diff}
+        if diff:
+            return verdict("ABORT_CONVERTER",
+                           ["V_C != V_B (%s) -> our TEXT conversion is wrong; "
+                            "fix N3, do not ship" % diff],
+                           False, winner=winner.variant, tier1_pass=True,
+                           tier2_measured=True)
+        if iou_c is not None and iou_w is not None and iou_w < iou_c - 0.01:
+            return verdict("ABORT_CONVERTER",
+                           ["(V_C ran) iou_ink(V_A*) %s < iou_ink(V_C) %s - 0.01 "
+                            "-> our mmproj/metadata conversion is worse than "
+                            "the same text model on the reference mmproj; fix "
+                            "N3" % (_fmt(iou_w), _fmt(iou_c))],
+                           False, winner=winner.variant, tier1_pass=True,
+                           tier2_measured=True)
+
+    paper = ((iou_w is not None and iou_b is not None and iou_w - iou_b >= 0.05)
+             or (aerr_b and aerr_w is not None and aerr_b >= 3.0 * aerr_w))
+    if margin_ok:
+        return verdict("SHIP_LOCAL",
+                       ["all Tier-1 conditions hold for %s; mean iou_ink %s >= "
+                        "mean iou_ink(V_B) %s + 0.02"
+                        % (winner.variant, _fmt(iou_w), _fmt(iou_b))],
+                       True, winner=winner.variant, tier1_pass=True,
+                       tier2_measured=True, paper_promotion=bool(paper))
+    return verdict("FALLBACK_REF",
+                   ["Tier-1 passed and aspect_err_ink %s <= V_B %s, but the "
+                    "Tier-2 margin failed: mean iou_ink %s < mean iou_ink(V_B) "
+                    "%s + 0.02. FALLBACK_REF IS A LEGITIMATE PASSING OUTCOME "
+                    "(plan §6.3/§7 step 11): delete N1 from the build, pin the "
+                    "`ref` channel in N5/N6, document why."
+                    % (_fmt(aerr_w), _fmt(aerr_b), _fmt(iou_w), _fmt(iou_b))],
+                   True, winner=winner.variant, tier1_pass=True,
+                   tier2_measured=True, paper_promotion=bool(paper))
+
+
+# ------------------------------------------------------------- drafter ----
+
+def drafter_probe(spec: str, va: Optional[Arm]) -> Dict[str, Any]:
+    """`--drafter` (plan §6.2 + decision 15): INFORMATION ONLY, never a gate.
+
+    scripts/start_svg_server.sh (N10) owns EXACTLY ONE literal argv list and
+    exposes no extra-args hook (verified by reading the script and its
+    --print-args output: SVG_BIN/SVG_MODEL/SVG_MMPROJ/SVG_PORT/SVG_CTX/
+    SVG_THREADS/MODCHIP_SVG_CORES/MODCHIP_SVG_MEDIA_MARKER/
+    MODCHIP_SVG_SKIP_VERIFY only).  `--spec-type` is hard-set to `none` in
+    that list, so measuring `ngram-map` would mean writing a SECOND flag list,
+    which N10 forbids.  Reported as "not measured" instead.
+
+    TODO (follow-up, needs an N10 change agreed by the owner): add
+    `SVG_SPEC_TYPE` (default `none`) to start_svg_server.sh, then this probe
+    can re-run V_A once per drafter setting and report accept-rate from the
+    server's `spec draft` log lines plus net tok/s.
+    """
+    names = [x.strip() for x in (spec or "").split(",") if x.strip()]
+    out: Dict[str, Any] = {"requested": names, "gates_the_run": False,
+                           "arms": {}}
+    base = None
+    if va is not None and va.score:
+        base = _mean_of(va, "decode_tps")
+    for name in names:
+        if name == "none":
+            out["arms"][name] = {
+                "status": "measured-by-default",
+                "note": "start_svg_server.sh always passes --spec-type none, so "
+                        "every V_A number in this gate IS the no-drafter "
+                        "baseline",
+                "accept_rate": None,
+                "net_tok_s": base,
+            }
+        else:
+            out["arms"][name] = {
+                "status": "not measured",
+                "accept_rate": None,
+                "net_tok_s": None,
+                "reason": "scripts/start_svg_server.sh has no extra-args hook "
+                          "and --spec-type is inside its single literal argv "
+                          "list; overriding it here would create the second "
+                          "flag list N10 forbids",
+                "baseline_tok_s": base,
+            }
+    return out
+
+
+# --------------------------------------------------------------- the gate --
+
+class Gate:
+    """Owns the output dict; one save() feeds BOTH the JSON and the Markdown,
+    so the published numbers cannot diverge (N18 acceptance)."""
+
+    def __init__(self, args: argparse.Namespace, files: Dict[str, str],
+                 images: List[CorpusImage], renderer: str,
+                 variants: List[str]) -> None:
+        self.args = args
+        self.files = files
+        self.images = images
+        self.renderer = renderer
+        self.variants = variants
+        self.sha_cache: Dict[str, str] = {}
+        self.manifest = load_manifest()
+        self.arms: Dict[str, Arm] = {}
+        self.decision: Optional[Decision] = None
+        self.drafter: Dict[str, Any] = {"requested": [], "status": "not requested"}
+        self.notes: List[str] = []
+        self.started = time.time()
+
+    # -- resume -----------------------------------------------------------
+    def load_resume(self) -> None:
+        path = self.args.out
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError) as exc:
+            self.notes.append("--resume: could not parse existing %s (%s); "
+                              "starting fresh" % (display(path), exc))
+            return
+        for rec in doc.get("arms") or []:
+            arm = Arm.from_record(rec)
+            if arm.variant not in VARIANTS or not arm.score:
+                continue
+            keep = {n: r for n, r in arm.score.items()
+                    if any(c.name == n for c in self.images)}
+            arm.score = keep
+            # re-point at the paths THIS host resolves (the JSON stores them in
+            # ${VAR} notation, so a resumed arm is rebuilt from VARIANTS)
+            fresh = make_arm(arm.variant, self.files, arm.temp or self.args.temp)
+            arm.binary, arm.model, arm.mmproj = fresh.binary, fresh.model, fresh.mmproj
+            arm.expect_2048 = fresh.expect_2048
+            if not arm.binary_sha256 and os.path.isfile(arm.binary):
+                arm.binary_sha256 = _sha256_file(arm.binary, self.sha_cache)
+            arm.workspace, arm.out_dir, arm.log_path = (fresh.workspace,
+                                                         fresh.out_dir, fresh.log_path)
+            arm.port = fresh.port
+            self.arms[arm.variant] = arm
+        self.notes.append("--resume: kept %s from %s"
+                          % (", ".join(sorted("%s(%d images)"
+                                              % (v, len(a.score))
+                                              for v, a in self.arms.items())) or "nothing",
+                             display(path)))
+
+    # -- records ----------------------------------------------------------
+    def means(self) -> Dict[str, Any]:
+        return {v: self.arms[v].means() for v in sorted(self.arms)}
+
+    def reproduce_command(self) -> str:
+        a = self.args
+        # NOTE: deliberately "python3 scripts/...", never sys.executable — the
+        # interpreter path is a host path and must not reach a published file.
+        return ("WORKSPACE_DIR=<workspace> MODCHIP_SVG_DIST=<dist> "
+                "python3 scripts/bench_unlimited_svg.py --variants %s "
+                "--corpus %s --max-tokens %d --image-deadline %g --mode %s "
+                "--temp %g"
+                % (",".join(self.variants), display(a.corpus), a.max_tokens,
+                   a.image_deadline, a.mode, a.temp))
+
+    def record(self) -> Dict[str, Any]:
+        shipping = self.arms.get("V_A") or self.arms.get("V_A2")
+        prov = {
+            "log_regex": LOG_REGEXES,
+            "image_size": shipping.image if shipping else None,
+            "tiles": shipping.tiles if shipping else None,
+            "image_tokens": svg_helper.IMAGE_TOKENS,
+            "image_tokens_note": "MEASURED 1057 (32*32 patches + 32 image_newline "
+                                 "+ 1 view_seperator), not the plan's 1024 "
+                                 "(F7 counts patches only)",
+        }
+        conv = self.manifest.get("converter") or {}
+        if conv:
+            prov["converter"] = {k: conv.get(k) for k in
+                                 ("script", "engine_patch", "b12604", "repo_rev")
+                                 if conv.get(k)}
+            prov["checkpoint_rev"] = (self.manifest.get("source") or {}).get("rev")
+        model_path = "Unlimited-SVG-Q8_0.gguf"
+        if shipping and shipping.model:
+            model_path = os.path.basename(shipping.model)
+        doc: Dict[str, Any] = {
+            "schema": SCHEMA,
+            "model_label": MODEL_LABEL,
+            "model_path": model_path,      # BASENAME ONLY (OPSEC, N19)
+            "generated_by": GENERATED_BY,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "renderer": self.renderer,
+            "verdict": self.decision.verdict if self.decision else "INCOMPLETE_RUN",
+            "provenance": prov,
+            "corpus": {
+                "dir": display(self.args.corpus),
+                "images": corpus_manifest(self.images),
+            },
+            "settings": {
+                "max_tokens": self.args.max_tokens,
+                "image_deadline_s": self.args.image_deadline,
+                "mode": self.args.mode,
+                "temp": self.args.temp,
+                "ctx_size": svg_helper.ctx_size(),
+                "image_tokens": svg_helper.IMAGE_TOKENS,
+                "timeout_note": "wall-clock per image is capped by "
+                                "--image-deadline; a truncated document says so "
+                                "in truncated_by",
+            },
+            "variants_requested": list(self.variants),
+            "notes": list(self.notes),
+            "arms": [self.arms[v].to_record() for v in sorted(self.arms)],
+            "means": self.means(),
+            "drafter": self.drafter,
+            "reproduce": self.reproduce_command(),
+            "decision": self.decision.to_record() if self.decision else {
+                "rule": SHIP_RULE, "passed": False, "verdict": "INCOMPLETE_RUN",
+                "reasons": ["run not finished"],
+            },
+        }
+        return doc
+
+    def save(self) -> None:
+        doc = self.record()
+        _write_json(doc, self.args.out)
+        if self.args.md:
+            _write_text(render_markdown(doc), self.args.md)
+
+
+def _write_json(doc: Dict[str, Any], path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def _write_text(text: str, path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------- markdown ---
+
+def _md_table(header: List[str], rows: List[List[str]]) -> str:
+    out = ["| " + " | ".join(header) + " |",
+           "| " + " | ".join(["---"] * len(header)) + " |"]
+    for r in rows:
+        out.append("| " + " | ".join(str(c) for c in r) + " |")
+    return "\n".join(out) + "\n"
+
+
+def render_markdown(doc: Dict[str, Any]) -> str:
+    """N18: generated from the SAME dict as the JSON (key-for-key)."""
+    dec = doc.get("decision") or {}
+    lines: List[str] = []
+    add = lines.append
+    add("# Unlimited-SVG pre-processing quality gate (N13/N18/N19)")
+    add("")
+    add("- **Verdict:** `%s` (exit `%s`, passed `%s`) — winner `%s`"
+        % (dec.get("verdict"), VERDICT_EXIT.get(str(dec.get("verdict")), ""),
+           dec.get("passed"), dec.get("winner") or "—"))
+    add("- **Generated by:** `%s` at %s" % (doc.get("generated_by"), doc.get("generated_at")))
+    add("- **Renderer (Tier-2):** `%s`" % doc.get("renderer"))
+    add("- **model_label / model_path:** `%s` / `%s`"
+        % (doc.get("model_label"), doc.get("model_path")))
+    add("")
+    add("## 1. Arms")
+    add("")
+    rows = []
+    for a in doc.get("arms") or []:
+        rows.append([
+            "**%s**" % a.get("variant"),
+            "`%s`" % os.path.basename(str(a.get("binary", ""))),
+            "`%s`" % str(a.get("binary_sha256", ""))[:12],
+            "`%s`" % os.path.basename(str(a.get("model", ""))),
+            "`%s`" % str(a.get("model_sha256", ""))[:12],
+            "`%s`" % os.path.basename(str(a.get("mmproj", ""))),
+            "`%s`" % str(a.get("mmproj_sha256", ""))[:12],
+            a.get("template"),
+            a.get("port"),
+            "complete" if a.get("complete") else "partial",
+        ])
+    add(_md_table(["Arm", "binary", "binary sha", "model", "model sha", "mmproj",
+                   "mmproj sha", "template", "port", "state"], rows))
+    for a in doc.get("arms") or []:
+        add("- **%s** — %s" % (a.get("variant"), a.get("purpose")))
+        add("  - chat_template in the GGUF: `%s`"
+            % str(a.get("chat_template") or "unreadable")[:120].replace("|", "\\|"))
+        add("  - manifest check: %s" % a.get("manifest_check"))
+        if a.get("error"):
+            add("  - error: %s" % a.get("error"))
+        if a.get("skipped"):
+            add("  - skipped: %s" % a.get("skipped"))
+    add("")
+    add("## 2. Runtime provenance (§6.5, parsed from each arm's server log)")
+    add("")
+    prov = doc.get("provenance") or {}
+    add("- image_size regex: `%s`" % (prov.get("log_regex") or {}).get("image_size"))
+    add("- tiles regex: `%s` — %s"
+        % ((prov.get("log_regex") or {}).get("tiles"),
+           (prov.get("log_regex") or {}).get("tiles_note")))
+    add("- image_tokens: `%s` (%s)" % (prov.get("image_tokens"),
+                                       prov.get("image_tokens_note")))
+    add("")
+    rows = []
+    for a in doc.get("arms") or []:
+        p = a.get("provenance") or {}
+        rows.append([a.get("variant"), "`%s`" % a.get("image_size"),
+                     "`%s`" % a.get("tiles"),
+                     " ; ".join(p.get("log_lines") or [])[:120] or "—",
+                     a.get("load_s")])
+    add(_md_table(["Arm", "image_size (log)", "tiles (log)",
+                   "log line", "server load s"], rows))
+    add("")
+    add("## 3. Tier-1 metrics (the only blockers, §5)")
+    add("")
+    for a in doc.get("arms") or []:
+        if not (a.get("images") or []):
+            add("### %s\n\n*no images measured%s*\n"
+                % (a.get("variant"),
+                   " (%s)" % a.get("skipped") if a.get("skipped") else ""))
+            continue
+        add("### %s" % a.get("variant"))
+        add("")
+        rows = []
+        for im in a.get("images") or []:
+            rows.append([im.get("name"), im.get("temp"),
+                         "yes" if im.get("valid_xml") else "**no**",
+                         "**yes** (%s)" % im.get("truncated_by") if im.get("truncated") else "no",
+                         im.get("n_image_elems"),
+                         _fmt(im.get("aspect_err_ink")),
+                         im.get("n_paths"),
+                         im.get("gen_tokens"),
+                         "%.1f" % float(im.get("wall_s") or 0.0),
+                         im.get("prompt_eval_s"),
+                         im.get("decode_tps")])
+        add(_md_table(["image", "temp", "valid_xml", "truncated", "n_image_elems",
+                       "aspect_err_ink", "paths", "tokens", "wall s",
+                       "prompt s", "decode t/s"], rows))
+        err = [im for im in a.get("images") or [] if im.get("error")]
+        for im in err:
+            add("- `%s` ERROR: %s" % (im.get("name"), im.get("error")))
+        add("")
+    add("## 4. Tier-2 metrics (reported, never a blocker on their own)")
+    add("")
+    if str(doc.get("renderer")) == "none" or not any(
+            (doc.get("means") or {}).get(v, {}).get("iou_ink") is not None
+            for v in (doc.get("means") or {})):
+        add("**renderer=none — fidelity: unmeasured.** `iou_ink` / `mae_luma` "
+            "are `null` for every arm, so §6.3's `TIE_TIER1_ONLY` tie-break "
+            "applies (ship on Tier-1 evidence only, aspect_err_ink <= 0.5 x "
+            "V_B).")
+    else:
+        rows = []
+        for a in doc.get("arms") or []:
+            m = (doc.get("means") or {}).get(a.get("variant"), {})
+            rend = next((im.get("renderer") for im in (a.get("images") or [])
+                         if im.get("renderer")), "none")
+            rows.append([a.get("variant"), rend,
+                         _fmt(m.get("iou_ink")), _fmt(m.get("mae_luma")),
+                         _fmt(m.get("aspect_err_ink"))])
+        add(_md_table(["Arm", "renderer", "mean iou_ink", "mean mae_luma",
+                       "mean aspect_err_ink"], rows))
+        for a in doc.get("arms") or []:
+            if not (a.get("images") or []):
+                continue
+            rows = []
+            for im in a.get("images") or []:
+                rows.append([im.get("name"), im.get("renderer"),
+                             _fmt(im.get("iou_ink")), _fmt(im.get("mae_luma"))])
+            if rows:
+                add("")
+                add("#### %s — per image" % a.get("variant"))
+                add("")
+                add(_md_table(["image", "renderer", "iou_ink", "mae_luma"], rows))
+    add("")
+    add("## 5. Means")
+    add("")
+    rows = []
+    for v, m in sorted((doc.get("means") or {}).items()):
+        rows.append([v, m.get("n_images"), m.get("valid_xml"), m.get("truncated"),
+                     m.get("n_image_elems"), _fmt(m.get("aspect_err_ink")),
+                     _fmt(m.get("iou_ink")), _fmt(m.get("mae_luma")),
+                     m.get("gen_tokens_total"), _fmt(m.get("gen_tokens_mean")),
+                     _fmt(m.get("wall_s_mean"), 1), _fmt(m.get("decode_tps_mean"), 1)])
+    add(_md_table(["Arm", "imgs", "valid", "trunc", "img_elems", "aspect_err",
+                   "iou", "mae", "tokens", "tok/img", "s/img", "t/s"], rows))
+    add("")
+    add("## 6. Decision rule (§6.3, implemented by `decide()`)")
+    add("")
+    add("> %s" % str(dec.get("rule", SHIP_RULE)).replace("\n", " "))
+    add("")
+    for r in dec.get("reasons") or []:
+        add("- %s" % r)
+    add("")
+    add("- paper promotion (M9): `%s`" % dec.get("paper_promotion"))
+    if dec.get("detail"):
+        add("- detail: `%s`" % json.dumps(dec.get("detail"), sort_keys=True))
+    add("")
+    add("## 7. Drafter (information only, decision 15)")
+    add("")
+    add("```json")
+    add(json.dumps(doc.get("drafter") or {}, indent=2, sort_keys=True))
+    add("```")
+    add("")
+    add("## 8. Reproduce")
+    add("")
+    add("```bash")
+    add(doc.get("reproduce") or "")
+    add("```")
+    add("")
+    add("Corpus: `%s` (`python3 scripts/svg_corpus.py <dir>` regenerates it; "
+        "never committed)." % (doc.get("corpus") or {}).get("dir", ""))
+    add("")
+    add("## 9. Corpus")
+    add("")
+    rows = []
+    for im in ((doc.get("corpus") or {}).get("images") or []):
+        rows.append([im.get("name"), str(im.get("sha256"))[:12], im.get("ink_bbox"),
+                     _fmt(im.get("aspect"), 3)])
+    add(_md_table(["image", "sha256", "ink_bbox", "aspect"], rows))
+    add("")
+    if doc.get("notes"):
+        add("## Notes")
+        add("")
+        for n in doc["notes"]:
+            add("- %s" % n)
+        add("")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------- CLI ---
+
+def parse_variants(spec: str) -> List[str]:
+    out: List[str] = []
+    for tok in (spec or "").split(","):
+        tok = tok.strip().upper()
+        if not tok:
+            continue
+        if tok not in VARIANTS:
+            raise SystemExit("[!] unknown variant %r (have: %s)"
+                             % (tok, ",".join(VARIANTS)))
+        if tok not in out:
+            out.append(tok)
+    if not out:
+        out = ["V_A", "V_A2", "V_B"]
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="bench_unlimited_svg.py",
+        description="Unlimited-SVG pre-processing bake-off / quality gate "
+                    "(plan N13). Writes the N19 JSON and the N18 Markdown from "
+                    "one generator.")
+    ap.add_argument("--variants", default="V_A,V_A2,V_B",
+                    help="comma list of V_A,V_A2,V_B,V_C (V_C is CONDITIONAL: "
+                         "it only runs if the verdict without it would be "
+                         "FALLBACK_REF or ABORT_CONVERTER)")
+    ap.add_argument("--corpus", default="",
+                    help="corpus dir (default: ${MODCHIP_SVG_DIST}/bench/corpus; "
+                         "generated with scripts/svg_corpus.py when empty, used "
+                         "as-is when it already holds *.png/*.jpg)")
+    ap.add_argument("--corpus-size", type=int, default=512)
+    ap.add_argument("--rebuild-corpus", action="store_true",
+                    help="regenerate the six synthetic images even if the "
+                         "corpus dir is non-empty")
+    ap.add_argument("--images", default="",
+                    help="comma list of image stems to run (default: all)")
+    ap.add_argument("--out", default=None,
+                    help="gate JSON (default: ${REPO_ROOT}/benchmarks/results/"
+                         "unlimited_svg_preproc_gate_v1.json)")
+    ap.add_argument("--md", default=None,
+                    help="gate Markdown (default: ${REPO_ROOT}/benchmarks/"
+                         "QUALITY_GATE_UNLIMITED_SVG.md; pass 'none' to skip)")
+    ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+                    help="vendor F5 generation budget (clamped by svg_helper "
+                         "to ctx - %d - 64)" % svg_helper.IMAGE_TOKENS)
+    ap.add_argument("--image-deadline", type=float, default=DEFAULT_IMAGE_DEADLINE_S,
+                    help="wall-clock cap per image (measured ~25 t/s at 4 "
+                         "threads: 30000 tokens is a ~1250 s stall)")
+    ap.add_argument("--wait-ready", type=float, default=DEFAULT_WAIT_READY_S,
+                    help="max seconds to wait for an arm's server to load")
+    ap.add_argument("--mode", default="icon", choices=sorted(svg_helper.MODES))
+    ap.add_argument("--temp", type=float, default=None,
+                    help="override the mode temperature (arm.temp)")
+    ap.add_argument("--renderer", default="auto",
+                    help="auto | none | cairosvg | rsvg-convert | svglib")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--drafter", default="",
+                    help="e.g. none,ngram-map — V_A only, INFORMATION ONLY "
+                         "(see the module docstring: reported 'not measured' "
+                         "because N10 exposes no extra-args hook)")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep completed variants/images from --out")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="resolve arms + corpus and print the plan; start no server")
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    variants = parse_variants(args.variants)
+    root = repo_root()
+    if not args.out:
+        args.out = os.path.join(root, "benchmarks", "results",
+                                "unlimited_svg_preproc_gate_v1.json")
+    if args.md is None:
+        args.md = os.path.join(root, "benchmarks", "QUALITY_GATE_UNLIMITED_SVG.md")
+    elif args.md.strip().lower() in ("none", "-"):
+        args.md = ""          # explicitly suppressed
+    files = resolve_files()
+
+    # per-arm temperature: the mode's vendor temperature unless overridden
+    temp = args.temp
+    if temp is None:
+        temp = float(svg_helper.MODES.get(args.mode, (0.0, 0))[0])
+    args.temp = temp
+
+    only = [x.strip() for x in args.images.split(",") if x.strip()] or None
+    corpus_dir = args.corpus or os.path.join(bench_root(), "corpus")
+    images = ensure_corpus(corpus_dir, args.corpus_size, only,
+                           rebuild=args.rebuild_corpus)
+    renderer_name, _fn = svg_fidelity.resolve_renderer()
+    if args.renderer == "none":
+        renderer_name = "none"
+    _log("corpus: %s (%s); renderer: %s"
+         % (", ".join(c.name for c in images), display(corpus_dir), renderer_name))
+
+    gate = Gate(args, files, images, renderer_name, variants)
+    args.corpus = corpus_dir
+    if args.resume:
+        gate.load_resume()
+
+    if args.dry_run:
+        for v in variants:
+            arm = make_arm(v, files, temp)
+            missing = arm_missing_files(arm)
+            print("%-4s port %-5d binary=%s model=%s mmproj=%s template=%s%s"
+                  % (v, arm.port, display(arm.binary), os.path.basename(arm.model),
+                     os.path.basename(arm.mmproj), arm.template,
+                     ("  MISSING: " + ", ".join(missing)) if missing else ""))
+        print("out: %s\nmd:  %s" % (display(args.out), display(args.md)))
+        print("reproduce: %s" % gate.reproduce_command())
+        return 0
+
+    unconditional = [v for v in variants if not VARIANTS[v]["conditional"]]
+    for v in unconditional:
+        arm = gate.arms.get(v)
+        if arm is None:
+            arm = make_arm(v, files, temp)
+            gate.arms[v] = arm
+        if arm.complete and all(c.name in arm.score for c in images):
+            _log("%s: complete already (--resume) — skipped" % v)
+            arm.complete = True
+            continue
+        run_arm(arm, images, gate=gate, max_tokens=args.max_tokens,
+                deadline_s=args.image_deadline, renderer=args.renderer,
+                mode=args.mode, seed=args.seed, wait_s=args.wait_ready)
+        gate.save()
+
+    # V_C is conditional (§6.2/O4): run it only when the verdict without it
+    # would be FALLBACK_REF or ABORT_CONVERTER.
+    if "V_C" in variants:
+        provisional = decide(gate.arms)
+        if provisional.verdict in ("FALLBACK_REF", "ABORT_CONVERTER"):
+            _log("V_C: provisional verdict %s -> running the diagnostic arm"
+                 % provisional.verdict)
+            arm = gate.arms.get("V_C") or make_arm("V_C", files, temp)
+            gate.arms["V_C"] = arm
+            run_arm(arm, images, gate=gate, max_tokens=args.max_tokens,
+                    deadline_s=args.image_deadline, renderer=args.renderer,
+                    mode=args.mode, seed=args.seed, wait_s=args.wait_ready)
+        else:
+            arm = gate.arms.setdefault("V_C", make_arm("V_C", files, temp))
+            arm.skipped = ("not required by §6.3 (verdict without it is %s)"
+                           % provisional.verdict)
+            _log("V_C: %s" % arm.skipped)
+
+    gate.drafter = drafter_probe(args.drafter, gate.arms.get("V_A"))
+    decision = decide(gate.arms)
+    gate.decision = decision
+    gate.save()
+
+    _log("=" * 64)
+    _log("VERDICT: %s (exit %d, passed=%s, winner=%s)"
+         % (decision.verdict, decision.exit_code, decision.passed,
+            decision.winner or "-"))
+    for r in decision.reasons:
+        _log("  - %s" % r)
+    _log("json: %s" % display(args.out))
+    _log("md:   %s" % display(args.md))
+    return int(decision.exit_code)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.stderr.write("[!] interrupted\n")
+        sys.exit(130)
