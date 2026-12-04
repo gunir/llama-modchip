@@ -25,6 +25,7 @@
 #   --with-mmproj          Also download & pass mmproj-Qwen3.8-Flash-Next-BF16.gguf (0.85 GiB vision projector)
 #   --corpus <dir>         Optional path to your codebase for Nemotron RouteCrack n-grams
 #   --port <port>          llama-server port (default: 8789)
+#   --with-svg             Also install the Unlimited-SVG helper channel (scripts/install_svg_helper.sh)
 # ==============================================================================
 set -euo pipefail
 
@@ -99,6 +100,7 @@ USE_PREBUILT="${USE_PREBUILT:-0}"
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 ACCEPT_ABLITERATED="${ACCEPT_ABLITERATED:-0}"
 WITH_MMPROJ="${WITH_MMPROJ:-0}"
+WITH_SVG="${WITH_SVG:-0}"
 USER_CORPUS_DIR=""
 SERVER_HOST="${SERVER_HOST:-127.0.0.1}"
 SERVER_PORT="${SERVER_PORT:-8789}"
@@ -146,6 +148,10 @@ while [[ $# -gt 0 ]]; do
             WITH_MMPROJ=1
             shift
             ;;
+        --with-svg)
+            WITH_SVG=1
+            shift
+            ;;
         --corpus)
             USER_CORPUS_DIR="$(resolve_path "$2")"
             shift 2
@@ -155,7 +161,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,28p' "$0"
+            sed -n '2,29p' "$0"
             exit 0
             ;;
         *)
@@ -1229,7 +1235,29 @@ echo "      ./modchip start        # Starts server + gateway in background"
 echo "      ./modchip chat         # Interactive terminal chat with live tok/s"
 echo "      ./modchip bench        # Run 30s benchmark & print shareable scorecard"
 echo "      ./modchip claude       # Launch Claude Code connected to local CPU engine"
+echo " Tip: ./modchip svg install   # Unlimited-SVG helper: fetch/sha-verify the raster -> SVG trace channel"
 echo ""
 echo " Or open the Live Web Chat & Telemetry HUD in your browser:"
 echo "      http://${GATEWAY_HOST}:${GATEWAY_PORT}"
 echo "=============================================================================="
+
+# --with-svg (plan §4.2 M3): best-effort helper channel install AFTER the chat
+# install is complete — a failure here (e.g. no weights reachable) must never
+# turn a successful chat install into a failed run.
+if [[ "$WITH_SVG" -eq 1 ]]; then
+    SVG_HELPER_INSTALLER="${REPO_ROOT}/scripts/install_svg_helper.sh"
+    if [[ -f "$SVG_HELPER_INSTALLER" ]]; then
+        echo "[*] --with-svg: installing the Unlimited-SVG helper channel (local)..."
+        svg_rc=0
+        bash "$SVG_HELPER_INSTALLER" --channel local || svg_rc=$?
+        if [[ "$svg_rc" -eq 0 ]]; then
+            echo " [+] Unlimited-SVG helper channel ready: ./modchip svg status"
+        else
+            echo " [!] Unlimited-SVG helper install FAILED (rc=$svg_rc) — chat install is intact."
+            echo "     Retry later with: ./modchip svg install"
+        fi
+    else
+        echo " [!] --with-svg: $SVG_HELPER_INSTALLER not found — helper channel NOT installed."
+        echo "     Chat install is intact; retry later with: ./modchip svg install"
+    fi
+fi
