@@ -29,6 +29,13 @@
 #   SVG_PORT                 listening port           (default: 8790)
 #   SVG_CTX                  --ctx-size               (default: 32768)
 #   SVG_THREADS              --threads/--threads-batch(default: 4)
+#   SVG_SPEC_TYPE        --spec-type value          (default: none)
+#                              Plan §4.1 N13 / §6.2 decision 15 want the
+#                              drafter measured WITHOUT duplicating this flag
+#                              list: scripts/bench_unlimited_svg.py --drafter
+#                              re-runs this one script once per setting through
+#                              this env var. Default `none` keeps today's
+#                              behaviour byte-for-byte.
 #   MODCHIP_SVG_CORES        taskset CPU list (e.g. "12,13,14,15"); when unset
 #                            it is derived from scripts/_cpu_topology.py: the
 #                            *other* L3 domain when the PC has more than one,
@@ -175,7 +182,13 @@ ARGV+=(
     --no-webui
     --offline
     -lm mlock
-    --spec-type none
+    # N13: the drafter is measured via SVG_SPEC_TYPE (default none == the
+    # literal list this script has always used); the bench --drafter probe
+    # re-runs THIS list per setting instead of writing a second flag list,
+    # which N10 forbids. Value is passed through verbatim — the server
+    # binary validates it (e.g. ngram-map-k, ngram-simple; NOT "ngram-map",
+    # which does not exist at the pinned sha).
+    --spec-type "${SVG_SPEC_TYPE:-none}"
     -lv 4
 )
 

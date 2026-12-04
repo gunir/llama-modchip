@@ -89,13 +89,18 @@ CLI
   --images a,b,c      subset (stems)
   --corpus DIR        generated if empty (scripts/svg_corpus.py); if DIR
                       already holds *.png/*.jpg they are used as-is (photos)
-  --drafter none,ngram-map   V_A only, INFORMATION ONLY (decision 15).
-                      scripts/start_svg_server.sh owns ONE literal argv list
-                      and exposes no extra-args hook (no SVG_EXTRA /
-                      MODCHIP_SVG_EXTRA_ARGS exist), so ngram-map cannot be
-                      measured without writing a second flag list, which N10
-                      forbids.  It is therefore reported as "not measured"
-                      with a TODO instead of duplicated flags.
+  --drafter none,ngram-map   V_A settings, INFORMATION ONLY (decision 15).
+                      start_svg_server.sh keeps ONE literal argv list but
+                      takes --spec-type from the SVG_SPEC_TYPE env var
+                      (default none), so the probe re-runs ONE corpus image
+                      per setting through that same list — no second flag
+                      list (N10).  Accept-rate is parsed from the server's
+                      "draft acceptance = ..." print_usage line; net tok/s
+                      from the same "eval time" line the arms use.
+                      NOTE: the literal name `ngram-map` does not exist at
+                      the pinned llama.cpp sha (the server refuses it); the
+                      probe maps it to `ngram-map-k`, the self-speculative
+                      ngram-map implementation, and records the mapping.
 
 Environment (all optional; NO path is hard-coded in this file):
   WORKSPACE_DIR        modchip workspace (bin/llama-server-modchip-svg,
@@ -1383,49 +1388,166 @@ def decide(arms: Dict[str, Arm]) -> Decision:
 
 # ------------------------------------------------------------- drafter ----
 
-def drafter_probe(spec: str, va: Optional[Arm]) -> Dict[str, Any]:
+#: plan §6.2 setting name (--drafter) -> the --spec-type value the pinned
+#: llama.cpp sha actually accepts.  The literal `ngram-map` does NOT exist at
+#: 46eb1742d+b12604 — the server refuses startup with
+#: "unknown speculative type: ngram-map" (verified against the built binary);
+#: ngram-map-k is the self-speculative ngram-map implementation (no draft
+#: model required), so the probe measures THAT and records the mapping.
+_DRAFTER_SPEC_TYPES: Dict[str, str] = {
+    "none": "none",
+    "ngram-map": "ngram-map-k",
+}
+
+#: the ONE server-log line with the accept-rate (tools/server/server-context.cpp
+#: print_usage, SLT_INF, visible at -lv 4 which start_svg_server.sh already
+#: passes):
+#:   "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f"
+#: printed once per finished task; it is absent when no draft token was ever
+#: generated (n_draft_total == 0), which is itself the honest "not measurable"
+#: signal.
+_DRAFT_ACCEPT_RE = re.compile(
+    r"draft acceptance\s*=\s*([0-9.]+)\s*\(\s*(\d+) accepted\s*/\s*"
+    r"(\d+) generated\)(?:.*?mean len\s*=\s*([0-9.]+))?")
+
+#: per-setting probe servers run sequentially on ports above the V_A..V_C range
+_DRAFTER_PORT_BASE = 8810
+
+
+def _drafter_probe_arm(setting: str, files: Dict[str, str], temp: float,
+                       port: int) -> Arm:
+    """V_A's arm rebuilt for one drafter setting: same binary/model/mmproj,
+    its OWN bench workspace so the probe's log/SVG artefacts never collide
+    with the published gate ones."""
+    arm = make_arm("V_A", files, temp)
+    root = os.path.join(bench_root(), "drafter", setting)
+    arm.workspace = os.path.join(root, "ws")
+    arm.out_dir = os.path.join(root, "svg")
+    arm.log_path = os.path.join(arm.workspace, "logs", "svg_server.log")
+    arm.port = port
+    os.makedirs(arm.out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(arm.log_path), exist_ok=True)
+    return arm
+
+
+def drafter_probe(spec: str, gate: "Gate") -> Dict[str, Any]:
     """`--drafter` (plan §6.2 + decision 15): INFORMATION ONLY, never a gate.
 
-    scripts/start_svg_server.sh (N10) owns EXACTLY ONE literal argv list and
-    exposes no extra-args hook (verified by reading the script and its
-    --print-args output: SVG_BIN/SVG_MODEL/SVG_MMPROJ/SVG_PORT/SVG_CTX/
-    SVG_THREADS/MODCHIP_SVG_CORES/MODCHIP_SVG_MEDIA_MARKER/
-    MODCHIP_SVG_SKIP_VERIFY only).  `--spec-type` is hard-set to `none` in
-    that list, so measuring `ngram-map` would mean writing a SECOND flag list,
-    which N10 forbids.  Reported as "not measured" instead.
-
-    TODO (follow-up, needs an N10 change agreed by the owner): add
-    `SVG_SPEC_TYPE` (default `none`) to start_svg_server.sh, then this probe
-    can re-run V_A once per drafter setting and report accept-rate from the
-    server's `spec draft` log lines plus net tok/s.
+    start_svg_server.sh keeps the ONE literal argv list N10 demands but reads
+    `--spec-type` from SVG_SPEC_TYPE (default `none` == the historical list),
+    so this probe re-runs V_A's settings for ONE corpus image per requested
+    drafter through that same list.  Accept-rate comes from the server's own
+    `draft acceptance = ...` print_usage line (server-context.cpp, SLT_INF);
+    net tok/s from the same `eval time` line parse_timings() uses.  Nothing
+    here gates the verdict, and nothing is guessed: a setting the engine
+    cannot run, or one that produces no draft tokens on this content, is
+    stored as the honest outcome with the log lines as evidence.
     """
     names = [x.strip() for x in (spec or "").split(",") if x.strip()]
     out: Dict[str, Any] = {"requested": names, "gates_the_run": False,
                            "arms": {}}
-    base = None
-    if va is not None and va.score:
-        base = _mean_of(va, "decode_tps")
-    for name in names:
-        if name == "none":
-            out["arms"][name] = {
-                "status": "measured-by-default",
-                "note": "start_svg_server.sh always passes --spec-type none, so "
-                        "every V_A number in this gate IS the no-drafter "
-                        "baseline",
-                "accept_rate": None,
-                "net_tok_s": base,
-            }
-        else:
-            out["arms"][name] = {
-                "status": "not measured",
-                "accept_rate": None,
-                "net_tok_s": None,
-                "reason": "scripts/start_svg_server.sh has no extra-args hook "
-                          "and --spec-type is inside its single literal argv "
-                          "list; overriding it here would create the second "
-                          "flag list N10 forbids",
-                "baseline_tok_s": base,
-            }
+    va = gate.arms.get("V_A")
+    base = _mean_of(va, "decode_tps") if (va is not None and va.score) else None
+    args = gate.args
+    image = gate.images[0] if gate.images else None
+    for idx, name in enumerate(names):
+        flag = _DRAFTER_SPEC_TYPES.get(name, name)
+        entry: Dict[str, Any] = {
+            "status": "not measured",
+            "spec_type_requested": name,
+            "spec_type_used": flag,
+            "image": image.name if image else None,
+            "accept_rate": None,
+            "accepted_tokens": None,
+            "draft_tokens": None,
+            "mean_accept_len": None,
+            "net_tok_s": None,
+            "baseline_tok_s": base,
+            "note": "",
+        }
+        if name != flag:
+            entry["note"] = (
+                "'--drafter %s' (plan name) measured as --spec-type %s: the "
+                "literal name does not exist at the pinned llama.cpp sha; "
+                "%s is the self-speculative ngram-map implementation"
+                % (name, flag, flag))
+        if image is None:
+            entry["reason"] = "no corpus image available to trace"
+            out["arms"][name] = entry
+            continue
+        arm = _drafter_probe_arm(name, gate.files, float(args.temp),
+                                  _DRAFTER_PORT_BASE + idx)
+        saved_env = {k: os.environ.get(k)
+                     for k in _ARM_ENV_KEYS + ("SVG_SPEC_TYPE",)}
+        cursor = LogCursor(arm.log_path)
+        try:
+            _apply_arm_env(arm)
+            os.environ["SVG_SPEC_TYPE"] = flag
+            _log("drafter[%s]: starting %s on :%d (--spec-type %s)"
+                % (name, display(arm.binary), arm.port, flag))
+            start_arm_server(arm, args.wait_ready)
+            spec_startup = [ln.strip() for ln in cursor.take().splitlines()
+                            if "spec" in ln.lower()]
+            if spec_startup:
+                entry["server_spec_log"] = [_scrub(ln)[:200]
+                                             for ln in spec_startup[-4:]]
+            cursor.reset()
+            gen = generate_one(arm, image, int(args.max_tokens), arm.temp,
+                               args.image_deadline, args.mode, args.seed)
+            text = cursor.take()
+            timings = parse_timings(text)
+            if timings["decode_s"] > 0 and timings["decode_tokens"]:
+                entry["net_tok_s"] = round(
+                    timings["decode_tokens"] / timings["decode_s"], 2)
+            rows = _DRAFT_ACCEPT_RE.findall(text)
+            if rows:
+                accepted = sum(int(r[1]) for r in rows)
+                generated = sum(int(r[2]) for r in rows)
+                entry["accepted_tokens"] = accepted
+                entry["draft_tokens"] = generated
+                if generated > 0:
+                    entry["accept_rate"] = round(float(accepted) / generated, 4)
+                    if all(r[3] for r in rows):
+                        entry["mean_accept_len"] = round(
+                            sum(float(r[3]) * int(r[2]) for r in rows)
+                            / generated, 2)
+                entry["status"] = "measured"
+            elif flag == "none":
+                entry["status"] = "measured"
+                extra = ("no 'draft acceptance' log line is expected: "
+                         "--spec-type none generates no draft tokens")
+                entry["note"] = (entry["note"] + " " + extra if entry["note"]
+                                 else extra)
+            else:
+                entry["status"] = "not measurable"
+                entry["reason"] = (
+                    "server logged no 'draft acceptance' line for this trace "
+                    "(n_draft_tokens == 0: the drafter found no usable "
+                    "n-gram continuation while tracing %s.svg); net tok/s "
+                    "is still measured" % image.name)
+            if entry["net_tok_s"] is None and entry["status"] == "measured":
+                entry["status"] = "partial"
+                entry["reason"] = "accept-rate parsed but no eval-time line"
+            if gen.warnings:
+                entry["warnings"] = list(gen.warnings)
+            _log("drafter[%s]: accept_rate=%s (%s/%s draft), net %s tok/s"
+                % (name, entry["accept_rate"], entry["accepted_tokens"],
+                   entry["draft_tokens"], entry["net_tok_s"]))
+        except (svg_helper.HelperError, OSError) as exc:
+            entry["reason"] = str(exc)
+            evidence = [ln.strip() for ln in cursor.take().splitlines()
+                        if "spec" in ln.lower() or "ERROR" in ln]
+            if evidence:
+                entry["log_evidence"] = [_scrub(ln)[:200] for ln in evidence[-6:]]
+            _log("drafter[%s]: NOT MEASURED — %s" % (name, exc))
+        finally:
+            stop_arm_server(arm)
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        out["arms"][name] = entry
     return out
 
 
@@ -1832,9 +1954,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="auto | none | cairosvg | rsvg-convert | svglib")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--drafter", default="",
-                    help="e.g. none,ngram-map — V_A only, INFORMATION ONLY "
-                         "(see the module docstring: reported 'not measured' "
-                         "because N10 exposes no extra-args hook)")
+                    help="e.g. none,ngram-map — V_A settings, INFORMATION ONLY "
+                         "(decision 15); traces one corpus image per setting "
+                         "through SVG_SPEC_TYPE and reports the server's own "
+                         "accept-rate + net tok/s")
     ap.add_argument("--resume", action="store_true",
                     help="keep completed variants/images from --out")
     ap.add_argument("--dry-run", action="store_true",
@@ -1922,7 +2045,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                            % provisional.verdict)
             _log("V_C: %s" % arm.skipped)
 
-    gate.drafter = drafter_probe(args.drafter, gate.arms.get("V_A"))
+    gate.drafter = drafter_probe(args.drafter, gate)
     decision = decide(gate.arms)
     gate.decision = decision
     gate.save()
