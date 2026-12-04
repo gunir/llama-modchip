@@ -386,5 +386,72 @@ class SvgCorpusFidelityTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# M2 guard (plan §4.2 M2 / §8 row "Chat inspect_gguf exits on the new arch",
+# finding 14): the chat profiler must RECOGNISE the helper arch without ever
+# refusing inside the inspector, because --audit and the TUI call inspect_gguf
+# directly and a sys.exit in there would kill fleet-wide auditing.
+# ---------------------------------------------------------------------------
+class SvgArchProfilerGuardTest(unittest.TestCase):
+
+    @staticmethod
+    def _write_minimal_svg_gguf(path: str) -> None:
+        """Synthetic GGUF v3 header: 0 tensors, one KV pair (the architecture).
+
+        A few dozen bytes — no tensors, no data, nothing but what inspect_gguf
+        reads before it starts using .get() defaults (plan §7 step 13).
+        """
+        import struct
+
+        def kv_string(key: str, value: str) -> bytes:
+            kb = key.encode("utf-8")
+            vb = value.encode("utf-8")
+            return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 8) + struct.pack("<Q", len(vb)) + vb
+
+        with open(path, "wb") as fh:
+            fh.write(b"GGUF")
+            fh.write(struct.pack("<I", 3))    # version
+            fh.write(struct.pack("<Q", 0))    # n_tensors
+            fh.write(struct.pack("<Q", 1))    # n_kv
+            fh.write(kv_string("general.architecture", "deepseek2-ocr"))
+
+    def test_inspect_gguf_does_not_exit_on_svg_arch(self):
+        import llama_modchip
+
+        tmp = tempfile.mkdtemp(prefix="svg_m2_")
+        try:
+            gguf = os.path.join(tmp, "Unlimited-SVG-Q8_0.gguf")
+            self._write_minimal_svg_gguf(gguf)
+
+            # 1. the inspector stays pure: no SystemExit, no exception.
+            try:
+                info = llama_modchip.inspect_gguf(gguf)
+            except SystemExit as exc:  # pragma: no cover - the regression
+                self.fail(f"inspect_gguf() must never sys.exit on the helper arch (finding 14), got SystemExit({exc.code})")
+            self.assertEqual(info.arch, "deepseek2-ocr")
+            self.assertTrue(info.is_svg_helper)
+            self.assertIn("deepseek2-ocr", llama_modchip.SVG_ARCHS)
+            # arch_summary / profile inputs must not blow up either (--audit path)
+            self.assertIsInstance(info.arch_summary, str)
+
+            # 2. main() refuses the single-model path with exit code 2 + the
+            #    helper message (main() returns the code; __main__ sys.exits it).
+            argv = ["llama_modchip.py", "--model", gguf]
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            old_argv = sys.argv
+            try:
+                sys.argv = argv
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = llama_modchip.main()
+            finally:
+                sys.argv = old_argv
+            self.assertEqual(rc, 2)
+            self.assertIn("deepseek2-ocr", buf_out.getvalue())
+            self.assertIn("raster\u2192vector helper arch", buf_out.getvalue())
+            self.assertIn("./modchip svg run <image>", buf_out.getvalue())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
