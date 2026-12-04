@@ -49,6 +49,19 @@ One unified `llama-modchip v3.2.5` binary (`GLIBC <= 2.30`, static `libstdc++` &
 
 ---
 
+## Raster → Vector helper (`Unlimited-SVG`)
+
+A locally converted [`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG) tracer (**MIT**, `~0.5 B` active params — a `12 L × 1280` DeepSeek-V2 MoE with `64` routed + `2` shared experts, top-6 — plus a SAM-ViT-B ⊕ CLIP-L-14-224 `DeepEncoder` vision tower) turns PNG/JPEG rasters into editable `<svg>` documents on CPU. It is an **additive helper, not a chat model**: it is absent from the `1-9` model menu above, runs as its own single-flight server on port `:8790` alongside the chat stack, and never enters `resolve_default_model()` or the endpoint scans.
+
+```bash
+./modchip svg install            # sha-verified local-channel weights → ${WORKSPACE_DIR}/models/svg
+./modchip svg run icon.png -o icon.svg   # traces on the 2048 px single view; autostarts the helper
+```
+
+For agents, the same core is an MCP stdio tool — `./modchip svg install` publishes it and `./modchip claude` auto-attaches it; any MCP client can spawn `scripts/mcp_raster_to_svg.py` directly. Every call **returns the output path plus a ≤1.5 KB structural digest, never the SVG body** — the agent edits the written `.svg` file instead of paying thousands of context tokens to re-read it. Details, the two-hunk `llama.cpp` pre-processing patch, and the measured bake-off: [`docs/UNLIMITED_SVG_OPTIMIZATIONS.md`](docs/UNLIMITED_SVG_OPTIMIZATIONS.md).
+
+---
+
 ## Quickstart
 
 ### 1-Command Setup & Interactive Chat (Linux, macOS & Windows)

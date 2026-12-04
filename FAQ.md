@@ -235,4 +235,14 @@ Applying the **single-token ($N=1$, GEMV) bandwidth formula** (`Throughput × Ac
 
 ---
 
+## Q18: Why isn't `Unlimited-SVG` in the model menu (`1-9`)?
+
+Because it is a **raster→vector tracer helper, not a chat model** — and putting a tracer on the chat path has a concrete failure mode, not just an aesthetic one:
+
+1. **The hazard (`cmd_claude` served-name matching).** `./modchip claude` does not ask the menu what is installed; it probes the *live* endpoint (`GET /v1/models`) and routes on the served model name (`modchip`, `cmd_claude`): `*Qwen3.8*` → Qwen banners, `*DeepSeek*` → the `DeepSeek-V4-Flash-…` family, `*Nemotron*`, `*Inkling*`… and — the trap — **any non-empty name that matches nothing falls through to a generic pass-through branch that becomes Claude Code's `--model` verbatim**. If `Unlimited-SVG` were a selectable chat preset, one `./modchip claude` against a running tracer would advertise the tracer as your conversation model, and every agent turn would be answered by a model whose output is a `<svg>` document streamed over 10 K+ tokens — while the same binary is RAM-gated and single-flight-locked for exactly that one-shot job.
+2. **The guards that keep it out.** The helper is absent from the `install.sh` `1-9` menu and from `modchip`'s `resolve_default_model()`; port `8790` is deliberately **not** in `cmd_start`/`find_any_active_endpoint`'s chat-port scans; `scripts/llama_modchip.py` recognises the `deepseek2-ocr` architecture only to *refuse* chat-profiling it (`./modchip` exits naming `./modchip svg run <image>` instead); and `modchip stop`'s cleanup `pkill` is anchored to the chat binary so it cannot SIGTERM a mid-trace helper.
+3. **How you *do* use it.** `./modchip svg install && ./modchip svg run icon.png`, the chat TUI's `/image <path>`, or the MCP stdio tool that `./modchip svg install` publishes for agents — surfaces where "I return a file path plus a ≤1.5 KB digest, never a conversation" is the documented contract. See [`docs/UNLIMITED_SVG_OPTIMIZATIONS.md`](docs/UNLIMITED_SVG_OPTIMIZATIONS.md).
+
+---
+
 *Navigation: [Back to Overview & Quickstart (`README.md`)](README.md) · [Technical Paper (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [`RouteCrack + Stockfish-PVS` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md)*
