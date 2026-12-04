@@ -31,7 +31,11 @@
 # Environment — every path comes from the environment, none is hard-coded here:
 #   MODCHIP_BUILD_DIR   build root            default ${NVME:-$HOME}/modchip-build
 #   NVME                roomy volume mount    default $HOME
-#   WORKSPACE_DIR       modchip workspace     default ${NVME:-$HOME}/modchip-workspace
+#   WORKSPACE_DIR       modchip workspace     default: modchip's own — env,
+#                       then .modchip_workspace, then ${REPO_ROOT}/workspace
+#                       (MINOR 6: same resolution as modchip:20-27, so the
+#                       engine lands exactly where svg_helper looks; the
+#                       multi-GB BUILD_ROOT stays on ${NVME:-$HOME})
 #   VENV                python venv holding cmake/ninja/torch
 #                       default ${BUILD_ROOT}/venv-convert (created on demand)
 #   PY                  python used to create that venv (default: python3 on PATH)
@@ -58,7 +62,18 @@ MODCHIP_PATCH="${REPO_ROOT}/patches/llama-modchip-v3.2.patch"
 SVG_PATCH="${REPO_ROOT}/patches/upstream/unlimited-svg-mtmd-v1.patch"
 
 BUILD_ROOT="${MODCHIP_BUILD_DIR:-${NVME:-$HOME}/modchip-build}"
-WORKSPACE_DIR="${WORKSPACE_DIR:-${NVME:-$HOME}/modchip-workspace}"
+# MINOR 6: the WORKSPACE_DIR default is intentionally modchip's own
+# (env → .modchip_workspace → ${REPO_ROOT}/workspace, modchip:20-27) so the
+# engine in ${WORKSPACE_DIR}/bin is exactly where svg_helper._check_binary
+# looks.  BUILD_ROOT/DIST (the multi-GB trees) deliberately stay on
+# ${NVME:-$HOME} with their require_free_space guards; only the ~23 MB of
+# binaries follow the workspace.  The multi-GB artefact INSTALL path is
+# protected by the free-space guard in install_svg_helper.sh (MAJOR 3).
+if [[ -z "${WORKSPACE_DIR:-}" && -f "${REPO_ROOT}/.modchip_workspace" ]]; then
+    _saved_ws="$(head -n 1 "${REPO_ROOT}/.modchip_workspace" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [[ -n "$_saved_ws" ]] && WORKSPACE_DIR="$_saved_ws"
+fi
+WORKSPACE_DIR="${WORKSPACE_DIR:-${REPO_ROOT}/workspace}"
 VENV="${VENV:-${BUILD_ROOT}/venv-convert}"
 
 # two separate source trees and two separate build directories (§7 finding 7)
@@ -85,7 +100,10 @@ REBUILD=0
 NO_PATCH=0
 
 usage() {
-    sed -n '2,44p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    # same header-printing idiom as install_svg_helper.sh / the gguf builder:
+    # stops at the first non-comment line, so growing the header cannot
+    # silently truncate --help
+    awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "${BASH_SOURCE[0]}"
 }
 
 # -------------------------------------------------------------------- flags ---

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import sys
 import unittest
@@ -498,6 +499,110 @@ class SvgArchProfilerGuardTest(unittest.TestCase):
             self.assertIn("./modchip svg run <image>", buf_out.getvalue())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# MINOR 1 — rotated-arc fallback must be the AABB of the ROTATED ellipse
+# ---------------------------------------------------------------------------
+
+class RotatedArcBBoxTest(unittest.TestCase):
+    # ellipse rx=100 ry=10 rotated 45°, endpoints at t=0 and t=90° of
+    # p(t) = R(45°) · (100 cos t, 10 sin t)  — a 90° arc.
+    PHI = math.radians(45.0)
+    P0 = (100 * math.cos(PHI), 100 * math.sin(PHI))            # 70.7107, 70.7107
+    P1 = (-10 * math.sin(PHI), 10 * math.cos(PHI))             # -7.0711, 7.0711
+    # true half-extents of the rotated ellipse
+    HW = math.hypot(100 * math.cos(PHI), 10 * math.sin(PHI))   # 71.0634
+    HH = math.hypot(100 * math.sin(PHI), 10 * math.cos(PHI))   # 71.0634
+
+    def test_rotated_arc_box_reaches_true_extent(self):
+        pts = tk._arc_reachable_points(*self.P0, *self.P1, 100, 10, 45, 0, 1)
+        self.assertTrue(pts)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        # the OLD fallback returned cx±rx / cy±ry — here y capped at ±10,
+        # which did not even contain the arc's own endpoint at y = 70.71.
+        self.assertAlmostEqual(max(ys), self.HH, delta=1e-9)
+        self.assertAlmostEqual(min(ys), -self.HH, delta=1e-9)
+        self.assertAlmostEqual(max(xs), self.HW, delta=1e-9)
+        self.assertAlmostEqual(min(xs), -self.HW, delta=1e-9)
+        self.assertGreater(max(ys), 71.0)   # the review's "71.1", not 10
+        # the box must contain both endpoints of the arc
+        for px, py in (self.P0, self.P1):
+            self.assertLessEqual(min(xs), px)
+            self.assertLessEqual(min(ys), py)
+        # end-to-end through content_bbox (float noise from the parser path)
+        d = "M%.4f %.4fA100 10 45 0 1 %.4f %.4f" % (*self.P0, *self.P1)
+        box = tk.content_bbox('<svg viewBox="-120 -120 240 240"><path d="%s"/></svg>' % d)
+        self.assertAlmostEqual(box[1], -self.HH, delta=1e-3)
+        self.assertAlmostEqual(box[3], self.HH, delta=1e-3)
+
+    def test_unrotated_arc_box_unchanged(self):
+        # regression guard: corpus-style donut, two 370-radius half arcs —
+        # the unrotated branch (exact sweep extremes) is untouched by MINOR 1
+        pts = tk._arc_reachable_points(512, 142, 512, 882, 370, 370, 0, 1, 1)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        self.assertAlmostEqual(min(xs), 512.0)   # this half only reaches x=512
+        self.assertAlmostEqual(min(ys), 142.0)
+        self.assertAlmostEqual(max(ys), 882.0)
+        ring = ('<svg viewBox="0 0 1024 1024"><path '
+                'd="M512 142A370 370 0 1 1 512 882 370 370 0 1 1 512 142Z"/></svg>')
+        self.assertEqual(tk.content_bbox(ring), (142.0, 142.0, 882.0, 882.0))
+
+
+# ---------------------------------------------------------------------------
+# MINOR 7 (MCP half) — the envelope ladder must re-test, revert, and CAP
+# ---------------------------------------------------------------------------
+
+class McpEnvelopeLadderTest(unittest.TestCase):
+    """mcp_raster_to_svg is stdlib-only and side-effect-free to import, so
+    its envelope path is testable without a server."""
+
+    class _Res:
+        """Stand-in for svg_helper.SvgResult: only .envelope() is used."""
+        ok = True
+
+        def __init__(self, env):
+            self._env = env
+            self.path = env.get("path", "/tmp/x.svg")
+
+        def envelope(self, inline="digest"):
+            return dict(self._env)
+
+    @staticmethod
+    def _big_env():
+        return {"ok": True, "path": "/very/long/" + "d" * 4000 + "/out.svg",
+                "bytes": 1234, "sha256": "a" * 64, "valid": True,
+                "warnings": ["w%d" % i for i in range(60)],
+                "gen_tokens": 12, "wall_ms": 34, "resume_used": False,
+                "mode": "icon",
+                "digest": {"tokens": [{"i": i} for i in range(200)]}}
+
+    def test_oversize_envelope_is_capped(self):
+        import mcp_raster_to_svg as mcp
+        env = self._big_env()
+        text = mcp._envelope_text(self._Res(env), "digest")
+        self.assertLessEqual(len(text.encode("utf-8")), mcp.MAX_ENVELOPE_BYTES)
+        json.loads(text)                      # still parseable JSON
+        self.assertIn("out.svg", text)        # path degraded to its basename
+
+    def test_ladder_is_the_shared_svg_helper_implementation(self):
+        # the two sides cannot drift: MCP delegates to the very same function
+        import mcp_raster_to_svg as mcp
+        import svg_helper as sh
+        env = self._big_env()
+        text = mcp._envelope_text(self._Res(env), "digest")
+        self.assertEqual(text, sh._envelope_json(env, limit=mcp.MAX_ENVELOPE_BYTES))
+
+    def test_small_envelope_untouched(self):
+        # no degradation when the envelope already fits (fast path intact)
+        import mcp_raster_to_svg as mcp
+        env = {"ok": True, "path": "/tmp/x.svg", "bytes": 10, "sha256": "b" * 64,
+               "valid": True, "warnings": [], "gen_tokens": 1, "wall_ms": 2,
+               "resume_used": False, "mode": "icon", "digest": {"n": 1}}
+        text = mcp._envelope_text(self._Res(env), "digest")
+        self.assertEqual(text, json.dumps(env, separators=(",", ":")))
 
 
 if __name__ == "__main__":

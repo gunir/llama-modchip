@@ -310,8 +310,10 @@ def _arc_reachable_points(
     endpoint-to-centre reparametrisation of SVG 1.1 F.6.5/F.6.6 plus the
     four candidate angles where x or y is extremal - geometry, not a
     rasteriser (§5 rejects a renderer, not a bounding box). Rotated arcs
-    fall back to the ellipse's whole box, which over-shoots a little instead
-    of silently under-shooting.
+    fall back to the AXIS-ALIGNED box of the whole rotated ellipse — an
+    over-approximation of the arc that is nevertheless a true bound; the
+    ellipse's own axis box (cx±rx, cy±ry) is NOT one: with rx=100 ry=10 and
+    a 45° rotation the ellipse reaches y = ±71.1, far outside cy±10.
     """
     rx, ry = abs(rx), abs(ry)
     if rx <= 0 or ry <= 0 or (x1 == x2 and y1 == y2):
@@ -353,9 +355,16 @@ def _arc_reachable_points(
         for t in (0.0, math.pi / 2, math.pi, 3.0 * math.pi / 2):
             if swept(t):
                 pts.append((cx + rx * math.cos(t), cy + ry * math.sin(t)))
-    else:  # conservative: the ellipse's own axis box
-        for px in (cx - rx, cx + rx):
-            for py in (cy - ry, cy + ry):
+    else:
+        # MINOR 1: axis-aligned bounding box of the ROTATED ellipse.
+        # x(t) = cx + rx*cos(phi)*cos t + ry*sin(phi)*sin t, so its half
+        # extent is hypot(rx*cos phi, ry*sin phi); y(t) likewise with the
+        # sin/cos pair swapped.  (The old cx±rx / cy±ry was the ellipse's
+        # OWN axis box, which is not a bound once phi != 0.)
+        hw = math.hypot(rx * cos_p, ry * sin_p)
+        hh = math.hypot(rx * sin_p, ry * cos_p)
+        for px in (cx - hw, cx + hw):
+            for py in (cy - hh, cy + hh):
                 pts.append((px, py))
     return pts
 

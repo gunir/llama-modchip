@@ -146,6 +146,24 @@ def _helper() -> Any:
     return _SVG_HELPER
 
 
+# The REAL module behind the envelope ladder, cached separately from
+# _helper(): tests inject fakes through _helper(), and the <=1.6 KB guarantee
+# must always be enforced by the SHIPPED svg_helper._envelope_json, never by
+# whatever a caller injected.
+_LADDER: Any = None
+
+
+def _ladder() -> Any:
+    global _LADDER
+    if _LADDER is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)      # same tolerated side effect as _helper()
+        import svg_helper                 # noqa: E402
+        _LADDER = svg_helper
+    return _LADDER
+
+
 def _negotiate_version(requested: Any) -> str:
     """Echo the client's protocolVersion when it is a sane date-version at
     least as new as the oldest one we were built against; otherwise answer
@@ -199,14 +217,16 @@ def _envelope_text(res: Any, inline: str) -> str:
         env["svg"] = body
     blob = json.dumps(env, separators=(",", ":"))
     if inline != "svg" and len(blob.encode("utf-8")) > MAX_ENVELOPE_BYTES:
-        # keep the promise rather than the detail (same fallback as the CLI):
-        # the digest shrinks first, then the warning list, so the envelope an
-        # agent parses always fits the 1.6 KB budget of plan §3.1.
-        env["digest"] = {"note": "digest_truncated_for_envelope"}
-        blob = json.dumps(env, separators=(",", ":"))
-    if inline != "svg" and len(blob.encode("utf-8")) > MAX_ENVELOPE_BYTES:
-        env["warnings"] = [str(w)[:48] for w in (env.get("warnings") or [])[:3]]
-        blob = json.dumps(env, separators=(",", ":"))
+        # MINOR 7 (MCP half): keep the promise rather than the detail, with
+        # the SAME ladder the CLI uses: svg_helper._envelope_json re-tests the
+        # byte length after every degradation step, REVERTS a step that did
+        # not help, and ends in a minimal shape that fits by construction.
+        # The old inline shrink here dropped the digest and trimmed warnings
+        # and returned whatever came out WITHOUT re-testing, so a long --out
+        # path could still break the documented "<=1.6 KB" cap.  Imported
+        # lazily through _ladder() — the REAL module, not the mockable
+        # _helper() seam (no import-time dependency, N9 rule).
+        blob = _ladder()._envelope_json(env, limit=MAX_ENVELOPE_BYTES)
     return blob
 
 

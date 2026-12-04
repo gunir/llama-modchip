@@ -63,7 +63,10 @@
 #   MODCHIP_BUILD_DIR  build root holding the venv        default ${NVME:-$HOME}/modchip-build
 #   VENV               convert venv (numpy + torch)       default ${BUILD_ROOT}/venv-convert
 #   WORKSPACE_DIR      modchip workspace holding bin/llama-quantize-modchip-svg
-#                      default ${NVME:-$HOME}/modchip-workspace
+#                      default: modchip's own — env, then .modchip_workspace,
+#                      then ${REPO_ROOT}/workspace (MINOR 6: same resolution
+#                      as modchip:20-27; the multi-GB DIST stays on
+#                      ${NVME:-$HOME})
 #   PY                 python used to CREATE the venv (never bare pip, F22)
 #   SVG_REQUIRED_FREE_GIB  minimum free GiB at DIST       default 25
 #
@@ -111,7 +114,18 @@ ARTIFACT_SET="unlimited-svg-q8-2048-v1"
 BUILD_ROOT="${MODCHIP_BUILD_DIR:-${NVME:-$HOME}/modchip-build}"
 DIST="${MODCHIP_SVG_DIST:-${NVME:-$HOME}/modchip-svg-dist}"
 VENV_PATH="${VENV:-${BUILD_ROOT}/venv-convert}"
-WORKSPACE_DIR_RESOLVED="${WORKSPACE_DIR:-${NVME:-$HOME}/modchip-workspace}"
+# MINOR 6: the WORKSPACE_DIR default is intentionally modchip's own
+# (env → .modchip_workspace → ${REPO_ROOT}/workspace, modchip:20-27) so the
+# quantizer installed under ${WORKSPACE_DIR}/bin is exactly where the engine
+# builder and svg_helper look.  BUILD_ROOT/DIST (the multi-GB trees) stay on
+# ${NVME:-$HOME} with their require_free_space guards; the multi-GB artefact
+# INSTALL path is protected by the free-space guard in install_svg_helper.sh
+# (MAJOR 3).
+if [[ -z "${WORKSPACE_DIR:-}" && -f "${REPO_ROOT}/.modchip_workspace" ]]; then
+    _saved_ws="$(head -n 1 "${REPO_ROOT}/.modchip_workspace" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [[ -n "$_saved_ws" ]] && WORKSPACE_DIR="$_saved_ws"
+fi
+WORKSPACE_DIR_RESOLVED="${WORKSPACE_DIR:-${REPO_ROOT}/workspace}"
 QUANTIZER_BIN="${WORKSPACE_DIR_RESOLVED}/bin/llama-quantize-modchip-svg"
 
 CKPT_DIR="${DIST}/ckpt"

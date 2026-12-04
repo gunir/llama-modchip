@@ -52,7 +52,12 @@
 #                      default ${NVME:-$HOME}/modchip-svg-dist
 #   NVME               roomy volume mount                 default $HOME
 #   WORKSPACE_DIR      modchip workspace root
-#                      default ${NVME:-$HOME}/modchip-workspace
+#                      default: modchip's own — env, then .modchip_workspace,
+#                      then ${REPO_ROOT}/workspace (MINOR 6: identical to
+#                      modchip:20-27 / start_svg_server.sh / svg_helper.py,
+#                      so an install always lands where the helper looks).
+#                      The multi-GB local install into it is protected by the
+#                      free-space gate in install_local() (MAJOR 3).
 #
 # Pinned artefacts (plan §1.3 F17/F19; read from the HF API at the cited revs —
 # a third-party re-upload therefore fails LOUDLY here, plan §8 "Third-party
@@ -67,7 +72,8 @@
 #
 # Exit codes:
 #   0  everything verified / installed
-#   1  usage error, download failure, missing source, refused overwrite
+#   1  usage error, download failure, missing source, refused overwrite,
+#      free-space gate refused (MAJOR 3)
 #   3  verification mismatch (prints file + expected/actual first 12 hex)
 #   4  destination allow-list violation (symlink or realpath escape)
 # ==============================================================================
@@ -106,7 +112,17 @@ LOCAL_FILE_NAMES=(
 )
 
 DIST="${MODCHIP_SVG_DIST:-${NVME:-$HOME}/modchip-svg-dist}"
-WORKSPACE_DIR="${WORKSPACE_DIR:-${NVME:-$HOME}/modchip-workspace}"
+# MINOR 6: the WORKSPACE_DIR default is intentionally modchip's own
+# (env → .modchip_workspace → ${REPO_ROOT}/workspace, modchip:20-27) so that
+# `install --channel local` writes exactly where svg_helper.workspace_dir()
+# and start_svg_server.sh look.  The multi-GB artefact paths (DIST, and the
+# builders' BUILD_ROOT) stay on ${NVME:-$HOME}; the multi-GB *install* into
+# the workspace is guarded by the free-space gate in install_local() (MAJOR 3).
+if [[ -z "${WORKSPACE_DIR:-}" && -f "${REPO_ROOT}/.modchip_workspace" ]]; then
+    _saved_ws="$(head -n 1 "${REPO_ROOT}/.modchip_workspace" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [[ -n "$_saved_ws" ]] && WORKSPACE_DIR="$_saved_ws"
+fi
+WORKSPACE_DIR="${WORKSPACE_DIR:-${REPO_ROOT}/workspace}"
 
 CHANNEL="local"
 DIST_ONLY=0
@@ -152,6 +168,39 @@ while [[ $# -gt 0 ]]; do
 done
 
 # -------------------------------------------------------------- path helpers ---
+# nearest existing ancestor, fully resolved (the target may not exist yet);
+# same helpers as build_svg_engine.sh / build_unlimited_svg_gguf.sh (MAJOR 3)
+existing_prefix() {
+    local p="$1"
+    while [[ -n "$p" && ! -e "$p" ]]; do
+        p="$(dirname -- "$p")"
+    done
+    [[ -n "$p" ]] || p="/"
+    # subshell: the cd below must not move the caller's working directory
+    ( cd -- "$p" 2>/dev/null && pwd -P ) || printf '/\n'
+}
+
+# free space in GiB (one decimal) on the filesystem holding $1
+free_gib_at() {
+    local target avail
+    target="$(existing_prefix "$1")"
+    avail="$(df -Pk -- "$target" 2>/dev/null | awk 'NR==2 {print $4}')" || avail=""
+    [[ -n "$avail" ]] || return 1
+    awk -v k="$avail" 'BEGIN { printf "%.1f", k / 1048576 }'
+}
+
+# integer/decimal-safe ">=" for the GiB figures printed by free_gib_at
+gib_ge() {
+    awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'
+}
+
+inside_repo_volume() {
+    local candidate abs_repo
+    abs_repo="$(cd -- "$REPO_ROOT" && pwd -P)"
+    candidate="$(existing_prefix "$1")"
+    [[ "$candidate" == "$abs_repo" || "$candidate" == "$abs_repo"/* ]]
+}
+
 # fully resolve a path, tolerating missing trailing components (GNU realpath
 # -m; python3 fallback for hosts without it)
 abspath_canonical() {
@@ -346,10 +395,54 @@ fetch() {
 }
 
 # ------------------------------------------------------------- install local ---
+# MAJOR 3: sum of the pinned `bytes` of the channel, in bytes.  The local
+# channel's pins come from the manifest (load_local_pins), so this is the
+# exact size the install needs — nothing estimated.
+pinned_total_bytes() {
+    local entry name bytes sum=0
+    for entry in "${CHANNEL_FILES[@]}"; do
+        IFS=$'\t' read -r name bytes _ <<< "$entry"
+        [[ "$bytes" =~ ^[0-9]+$ ]] \
+            || die "pinned entry for '${name}' has a non-numeric size: '${bytes}'"
+        sum=$((sum + bytes))
+    done
+    printf '%s\n' "$sum"
+}
+
+# require_free_space <dest> <need_bytes> — the MAJOR 3 gate, same idiom as
+# build_svg_engine.sh / build_unlimited_svg_gguf.sh require_free_space():
+# refuse BEFORE the first write when the destination volume cannot hold the
+# payload, and name the 24 G repo volume (F2b) when the destination sits on
+# it.  Returns 1 (caller dies) — never writes anything.
+require_free_space() {
+    local dest="${1%/}" need_bytes="$2"
+    local need_gib free
+    need_gib="$(awk -v b="$need_bytes" 'BEGIN { printf "%.2f", b / 1073741824 }')"
+    if ! free="$(free_gib_at "$dest")" || [[ -z "$free" ]]; then
+        log "[!] ERROR: cannot read free space at ${dest} — refusing to start a ${need_gib} GiB install blind"
+        return 1
+    fi
+    local note=""
+    if inside_repo_volume "$dest"; then
+        note=" NOTE: ${dest} is on the repo volume ${REPO_ROOT} — that is the 24 G volume of plan F2b; if this install leaves it too tight, point WORKSPACE_DIR at a roomy volume."
+    fi
+    if ! gib_ge "$free" "$need_gib"; then
+        log "[!] ERROR: free-space gate: ${dest} has ${free} GiB free, the pinned files need ${need_gib} GiB.${note}"
+        log "[!] ERROR: nothing was copied. Set WORKSPACE_DIR (or NVME) to a roomy volume and re-run."
+        return 1
+    fi
+    log "[+] ${free} GiB free at ${dest} (>= ${need_gib} GiB of pinned bytes)"$'\n'"[i] remaining after a full install: ~$(awk -v f="$free" -v b="$need_bytes" 'BEGIN { printf "%.1f", f - b / 1073741824 }') GiB free.${note}"
+    return 0
+}
+
 # Copies the locally-built channel artefacts from ${DIST} into models/svg,
 # verifying at the destination after the copy.
 install_local() {
     local entry name bytes sha src target rc
+    local -a todo=()
+    local need_bytes=0
+    # pass 1: classify every pinned file (cached / to-copy) and total the
+    # bytes that still have to be written — BEFORE anything is copied.
     for entry in "${CHANNEL_FILES[@]}"; do
         IFS=$'\t' read -r name bytes sha <<< "$entry"
         src="${DIST}/${name}"
@@ -370,10 +463,32 @@ install_local() {
             fi
             log "[i] --force: replacing ${target}"
         fi
+        todo+=("$entry")
+        need_bytes=$((need_bytes + bytes))
+    done
+    # MAJOR 3: free-space gate for exactly what is still to be written, on
+    # the RESOLVED destination, before the first cp.  (A cached run writes
+    # nothing and needs no gate.)
+    if [[ ${#todo[@]} -gt 0 ]]; then
+        log "[i] local channel pins total $(pinned_total_bytes) B; still to copy: ${need_bytes} B"
+        require_free_space "$DEST_DIR" "$need_bytes" \
+            || die "environment gate failed: not enough space for the local channel (see above)"
+    fi
+    # pass 2: copy + verify.  A failed cp or a failed post-copy verify LEAVES
+    # A DIFFERENT FILE at the target, which would make the next run refuse
+    # without --force — exactly the ENOSPC fragment MAJOR 3 names.  Remove it.
+    for entry in ${todo[@]+"${todo[@]}"}; do
+        IFS=$'\t' read -r name bytes sha <<< "$entry"
+        src="${DIST}/${name}"
+        target="${DEST_DIR}/${name}"
         mkdir -p -- "$DEST_DIR" || die "cannot create destination: ${DEST_DIR}"
-        cp -f -- "$src" "$target" || die "copy failed: ${src} -> ${target}"
+        if ! cp -f -- "$src" "$target"; then
+            rm -f -- "$target"
+            die "copy failed: ${src} -> ${target} (partial target removed — re-run once the volume has space)"
+        fi
         if ! verify "$target" "$bytes" "$sha"; then
-            die_verify "post-copy verification failed: ${target} (source ${src})"
+            rm -f -- "$target"
+            die_verify "post-copy verification failed: ${target} (source ${src}) — bad target removed, re-run the install"
         fi
         log "[ok] installed ${target}"
     done
