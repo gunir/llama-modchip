@@ -348,6 +348,110 @@ def check_hashes_and_pinned_revs(manifest: dict[str, Any], g: GateResult) -> Non
         if cs_fn and expected_sha not in cs_fn:
             g.fail(f"modchip cmd_checksums(): missing SHA-256 {expected_sha[:12]}... for {artifact}")
 
+    # 6. Unlimited-SVG helper pins (plan §4.2 M5); failures print file + key.
+    check_svg_helper_pins(REPO_ROOT, g)
+
+
+# ---------------------------------------------------------------------------
+# Gate 4b: Unlimited-SVG helper manifest pins (scripts/svg_helper_manifest.json)
+# ---------------------------------------------------------------------------
+# Third-party byte-size constants for the drift detector below.  These are the
+# sizes of OTHER people's repos (markldn/Unlimited-SVG-GGUF 'ref',
+# Xylolabs/Unlimited-SVG-GGUF 'oracle'); a mismatch means THEY re-uploaded a
+# file under the very name (and repo rev) we pinned — which is exactly when we
+# want to know, because our sha256/byte pins silently describe a different file.
+# The 'local' channel is the shipping channel (plan §11), so this check can
+# NEVER break a user's install; it only guards the bake-off baseline and the
+# numeric oracle (plan §8 "Third-party repos re-uploaded / vanish").
+SVG_THIRD_PARTY_BYTES: dict[tuple[str, str], int] = {
+    ("ref", "Unlimited-SVG-Q8_0.gguf"): 3125988384,
+    ("ref", "mmproj-Unlimited-SVG-F16.gguf"): 825245696,
+    ("oracle", "mmproj-Unlimited-SVG-BF16.gguf"): 867582080,
+}
+
+
+def _check_svg_sha256_fields(node: Any, path: str, g: GateResult) -> None:
+    """M5(ii): every *sha256 field in the manifest is 64-hex (file + key named)."""
+    if isinstance(node, dict):
+        for key, val in node.items():
+            sub = f"{path}.{key}" if path else key
+            if key.endswith("sha256"):
+                if not isinstance(val, str) or not re.fullmatch(r"[0-9a-f]{64}", val):
+                    g.fail(f"scripts/svg_helper_manifest.json: invalid SHA-256 at {sub}: '{val}'")
+            else:
+                _check_svg_sha256_fields(val, sub, g)
+    elif isinstance(node, list):
+        for i, val in enumerate(node):
+            _check_svg_sha256_fields(val, f"{path}[{i}]", g)
+
+
+def check_svg_helper_pins(repo: Path, g: GateResult) -> None:
+    """Validate scripts/svg_helper_manifest.json (plan §4.2 M5, steps (i)-(iv)).
+
+    The feature has landed (plan §7 steps 6-9), so a missing/unreadable manifest
+    is a FAIL, never a skip — same reason §10 O7 dropped
+    check_svg_engine_patch_applies: a check that skips when its precondition is
+    absent can never fail.
+    """
+    manifest_path = repo / "scripts" / "svg_helper_manifest.json"
+    installer_path = repo / "scripts" / "install_svg_helper.sh"
+    if not manifest_path.exists():
+        g.fail("scripts/svg_helper_manifest.json: missing (pins are written by scripts/build_unlimited_svg_gguf.sh)")
+        return
+    try:
+        svg = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        g.fail(f"scripts/svg_helper_manifest.json: unreadable ({exc})")
+        return
+    channels = svg.get("channels", {})
+
+    # (i) every pinned rev must be a full 40-hex commit SHA (no branch/tag names)
+    for key, val in (
+        ("source.rev", svg.get("source", {}).get("rev")),
+        ("converter.repo_rev", svg.get("converter", {}).get("repo_rev")),
+        ("channels.ref.rev", channels.get("ref", {}).get("rev")),
+        ("channels.oracle.rev", channels.get("oracle", {}).get("rev")),
+    ):
+        if not isinstance(val, str) or not re.fullmatch(r"[0-9a-f]{40}", val):
+            g.fail(f"scripts/svg_helper_manifest.json: {key}='{val}' is not a pinned 40-hex commit SHA")
+
+    # (ii) every sha256 field is a lowercase 64-hex digest
+    _check_svg_sha256_fields(svg, "", g)
+
+    # (iii) third-party byte drift detector (see SVG_THIRD_PARTY_BYTES above)
+    for ch in ("ref", "oracle"):
+        for i, entry in enumerate(channels.get(ch, {}).get("files", [])):
+            name = entry.get("file", "?") if isinstance(entry, dict) else "?"
+            expected = SVG_THIRD_PARTY_BYTES.get((ch, name))
+            if expected is None:
+                g.fail(f"scripts/svg_helper_manifest.json: channels.{ch}.files[{i}].file '{name}' is not a pinned third-party artefact (update the checker constant deliberately, never silently)")
+            elif isinstance(entry, dict) and entry.get("bytes") != expected:
+                g.fail(f"scripts/svg_helper_manifest.json: channels.{ch}.files[{i}].bytes={entry.get('bytes')} != {expected} for {name} -- third-party repo re-uploaded (their bytes; 'local' is the shipping channel)")
+
+    # (iv) channels.local.files[*].file == install_svg_helper.sh LOCAL_FILE_NAMES
+    # (parsed from the installer so the two lists cannot drift; the installer
+    # itself cross-references this check in its comments)
+    if not installer_path.exists():
+        g.fail("scripts/install_svg_helper.sh: missing (cannot cross-check channels.local file names)")
+        return
+    installer_txt = installer_path.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"^LOCAL_FILE_NAMES=\((.*?)\)", installer_txt, re.MULTILINE | re.DOTALL)
+    if not m:
+        g.fail("scripts/install_svg_helper.sh: could not parse LOCAL_FILE_NAMES")
+        return
+    expected_names = re.findall(r'"([^"]+)"', m.group(1))
+    local_names = [
+        entry.get("file")
+        for entry in channels.get("local", {}).get("files", [])
+        if isinstance(entry, dict)
+    ]
+    for name in expected_names:
+        if name not in local_names:
+            g.fail(f"scripts/svg_helper_manifest.json: channels.local.files has no entry for '{name}' expected by install_svg_helper.sh LOCAL_FILE_NAMES")
+    for name in local_names:
+        if name not in expected_names:
+            g.fail(f"scripts/svg_helper_manifest.json: channels.local.files lists '{name}' which install_svg_helper.sh LOCAL_FILE_NAMES does not expect")
+
 
 # ---------------------------------------------------------------------------
 # Gate 5: Benchmark JSON <-> Markdown Reconciliation (Aggregate + W1..W4 + Accept % + Mean Len)
