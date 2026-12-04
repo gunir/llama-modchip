@@ -1,0 +1,804 @@
+#!/usr/bin/env python3
+"""
+svg_toolkit.py — stdlib-only SVG validation, tidy, and agent-facing digest
+===========================================================================
+Part of the Unlimited-SVG raster->vector helper (ARCHITECTURE_PLAN
+§4.1 N7). Everything here runs on CPython 3.11 with the standard library
+alone (the `[3.11]` rule): no PIL, no numpy, no external renderer, no
+network, no files. This is the Tier-1 purity requirement of §5 — the hard
+gate metrics (``valid_xml``, ``truncated``, ``n_image_elems``,
+``has_close_tag``, ``aspect_err_ink``) must be computable on a PC that only
+has ``python3`` + ``numpy`` installed.
+
+Public surface:
+  SvgReport           structural facts about one SVG document
+  parse_and_validate  never raises; malformed/truncated input becomes a report
+  content_bbox        bbox of drawn geometry from `d` data + simple primitives
+  tidy                provably-safe trimming (post-</svg>, comments, gaps)
+  digest              <=1536 B JSON-serialisable summary for the agent
+  _scrub_control_seqs neutralises chat-template / tool-call control literals
+  aspect_err_ink      Tier-1 discriminator: SVG content box vs source ink box
+
+Design notes:
+  * ``tidy`` deliberately never re-emits geometry: it only deletes bytes
+    between/after markup, so ``parse_and_validate(tidy(x)).valid ==
+    parse_and_validate(x).valid`` holds (O3 in §10: no minifier, no
+    coordinate rewriting).
+  * Only the agent-facing ``digest`` is scrubbed; the ``.svg`` written to
+    disk must stay byte-faithful to what the model produced (§8/§10-15).
+  * Offsets (``last_good_offset``) are indices into the ``str``; for the
+    ASCII/UTF-8-with-ASCII-markup documents the model emits they equal the
+    byte offset, which is what the resume-and-stitch caller needs.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+import unicodedata
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+Box = Tuple[float, float, float, float]
+
+# The replacement for the "<|" and "|>" digraphs: U+00A6 BROKEN BAR keeps the
+# visual hint for a human reader but is inert for the gateway's DSML parser
+# (gateway/sse_gateway.py:310-500) and is stable under NFKC, which keeps
+# _scrub_control_seqs idempotent.
+_PIPE_SAFE = "\u00a6"
+
+# Zero-width / invisible code points used to smuggle control sequences past a
+# naive substring check, plus SOFT HYPHEN. Stripped before NFKC so that
+# "<​|" (with a hidden space) still collapses into the digraph and gets
+# neutralised.
+_INVISIBLE_RE = re.compile("[\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad]")
+
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_SVG_CLOSE_RE = re.compile(r"</\s*svg\s*>", re.IGNORECASE)
+_XML_NS = "{http://www.w3.org/2000/svg}"
+
+# Start-tag sniff used when the document does not parse (truncated output):
+# counts every tag that at least *started*, comments stripped first.
+_START_TAG_RE = re.compile(r"<([A-Za-z_][\w.\-]*)")
+# A full tag: name + attributes + the closing ">". Attribute values are
+# matched quote-aware so a ">" inside a quoted value cannot end the match.
+_FULL_TAG_RE = re.compile(
+    r"<(/?)([A-Za-z_][\w.\-]*)((?:\"[^\"]*\"|'[^']*'|[^'\">])*)>", re.DOTALL
+)
+_NUMBER_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_ATTR_RE = re.compile(r"([\w:.\-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+_D_ATTR_RE = re.compile(
+    r"""(?<![\w:.\-])d\s*=\s*(?:"([^"]*)"|'([^']*)')"""
+)
+_PRIMITIVE_RE = re.compile(
+    r"<(rect|circle|ellipse|line|polyline|polygon)\b((?:\"[^\"]*\"|'[^']*'|[^'\">])*)>"
+)
+_TEXT_ELEM_RE = re.compile(
+    r"<text\b[^>]*>(.*?)</text\s*>", re.DOTALL | re.IGNORECASE
+)
+_PATH_CMDS = "MmLlHhVvCcSsQqTtAaZz"
+
+
+@dataclass
+class SvgReport:
+    """Structural facts about one (possibly broken) SVG document."""
+
+    valid: bool = False
+    closed: bool = False
+    root_tag: str = ""
+    n_elements: Dict[str, int] = field(default_factory=dict)
+    n_paths: int = 0
+    n_image_elems: int = 0
+    has_viewBox: bool = False
+    viewBox: Optional[Box] = None
+    content_bbox: Optional[Box] = None
+    warnings: List[str] = field(default_factory=list)
+    last_good_offset: int = 0
+    control_seq_scrubbed: bool = False
+
+
+@dataclass
+class TidyResult:
+    """Outcome of tidy(): the cleaned text plus byte accounting."""
+
+    text: str
+    bytes_before: int
+    bytes_after: int
+    trimmed: bool
+
+
+def _local(tag: str) -> str:
+    """Strip a '{namespace}' (parsed) or 'prefix:' (raw) tag qualifier."""
+    if tag.startswith("{"):
+        return tag.rsplit("}", 1)[-1]
+    return tag.split(":", 1)[-1] if ":" in tag else tag
+
+
+def _scrub_control_seqs(s: str) -> str:
+    """Neutralise chat-template / tool-call control literals in one string.
+
+    Pipeline: (1) drop invisible code points (U+200B..U+200F, U+2060, U+FEFF,
+    U+00AD) that could hide a digraph; (2) NFKC so fullwidth forms collapse
+    (U+FF5C FULLWIDTH VERTICAL LINE -> '|', U+FF1C -> '<', U+FF1E -> '>');
+    (3) replace the "<|" and "|>" digraphs with U+00A6 BROKEN BAR.
+
+    Guarantees: the output contains neither "<|" nor "|>"; the function is
+    idempotent (NFKC is idempotent, the invisibles are gone, the digraphs
+    are gone and cannot be re-created) and deterministic (pure function of
+    the input). Non-str input is returned unchanged so digest() can be
+    defensive about every value it emits.
+    """
+    if not isinstance(s, str):
+        return s
+    out = _INVISIBLE_RE.sub("", s)
+    out = unicodedata.normalize("NFKC", out)
+    out = out.replace("<|", "<" + _PIPE_SAFE)
+    out = out.replace("|>", _PIPE_SAFE + ">")
+    return out
+
+
+def _needs_scrub(s: str) -> bool:
+    """True when _scrub_control_seqs would change s (invisibles, fullwidth
+    or digraph forms present)."""
+    return _scrub_control_seqs(s) != s
+
+
+def _parse_viewbox(raw: Optional[str]) -> Optional[Box]:
+    """Parse an SVG viewBox attribute ('minx miny w h', comma-or-space
+    separated) into a float tuple, or None when absent/malformed."""
+    if not raw:
+        return None
+    parts = [p for p in re.split(r"[\s,]+", raw.strip()) if p]
+    if len(parts) != 4:
+        return None
+    try:
+        return tuple(float(p) for p in parts)  # type: ignore[return-value]
+    except ValueError:
+        return None
+
+
+def _attrs_of(attr_text: str) -> Dict[str, str]:
+    """Extract attribute name->value pairs from a raw tag-attribute run."""
+    out: Dict[str, str] = {}
+    for m in _ATTR_RE.finditer(attr_text):
+        name = m.group(1)
+        value = m.group(2) if m.group(2) is not None else m.group(3)
+        out[name.lower()] = value
+    return out
+
+
+def _scan_document(svg_text: str) -> Tuple[int, Optional[int], bool]:
+    """Single pass over raw markup tracking which elements *completed*.
+
+    Returns (last_complete_end, root_close_end, saw_any_tag):
+      last_complete_end -- offset just past the end tag (or "/>") of the last
+        element whose closing marker was seen, deepest-first; 0 if none.
+      root_close_end    -- offset just past the last close of the FIRST tag
+        of the document (the root), i.e. the safe stitch point for a
+        document that was cut after "</svg>"; None if the root never closed.
+      saw_any_tag       -- False for text with no recognisable tag at all.
+    """
+    stack: List[str] = []
+    root_name: Optional[str] = None
+    saw_any = False
+    last_complete = 0
+    root_close: Optional[int] = None
+    for m in _FULL_TAG_RE.finditer(svg_text):
+        saw_any = True
+        closing, name, attrs = m.group(1), m.group(2), m.group(3)
+        if root_name is None:
+            root_name = name
+        if closing:
+            # Pop the matching open; tolerate unbalanced closes by ignoring
+            # them (the XML parser is the arbiter of validity, this scan
+            # only locates stitch offsets in text that will NOT parse).
+            if name in stack:
+                while stack[-1] != name:
+                    stack.pop()
+                stack.pop()
+                if not stack:
+                    root_close = m.end()
+                if name != root_name:
+                    last_complete = m.end()
+            continue
+        if attrs.rstrip().endswith("/"):
+            if not stack and name == root_name:
+                root_close = m.end()
+            last_complete = m.end()
+            continue
+        stack.append(name)
+    return last_complete, root_close, saw_any
+
+
+def parse_and_validate(svg_text: str) -> SvgReport:
+    """Parse an SVG document into an SvgReport. NEVER raises.
+
+    Well-formed documents get exact per-tag element counts from the parsed
+    tree; truncated ones fall back to a regex scan so the report is still
+    useful (counts then include tags that started but were cut). A document
+    whose root element was opened but never closed (or that was cut mid
+    attribute / mid ``d=``) gets warnings ∋ "truncated" and a
+    ``last_good_offset`` just past the last complete element, which is the
+    stitch point the resume path (N8 _resume) appends onto.
+    """
+    if svg_text is None:
+        svg_text = ""
+    rep = SvgReport()
+    rep.control_seq_scrubbed = _needs_scrub(svg_text)
+    rep.closed = _SVG_CLOSE_RE.search(svg_text) is not None
+    rep.content_bbox = content_bbox(svg_text)
+
+    parse_error: Optional[str] = None
+    root = None
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError as exc:  # malformed OR truncated: report, never raise
+        parse_error = str(exc)
+    except Exception as exc:  # defensive: ET can raise ValueError on nil bytes
+        parse_error = str(exc)
+
+    if root is not None:
+        rep.root_tag = _local(root.tag)
+        counts: Dict[str, int] = {}
+        for el in root.iter():
+            name = _local(el.tag) if isinstance(el.tag, str) else ""
+            if not name:
+                continue
+            counts[name] = counts.get(name, 0) + 1
+        rep.n_elements = counts
+    else:
+        rep.warnings.append("malformed")
+        if parse_error:
+            rep.warnings.append("xml: " + parse_error[:120])
+        stripped = _COMMENT_RE.sub("", svg_text)
+        counts = {}
+        for m in _START_TAG_RE.finditer(stripped):
+            name = _local(m.group(1))
+            counts[name] = counts.get(name, 0) + 1
+        rep.n_elements = counts
+        first = _START_TAG_RE.search(stripped)
+        rep.root_tag = _local(first.group(1)) if first else ""
+
+    rep.n_paths = rep.n_elements.get("path", 0)
+    rep.n_image_elems = rep.n_elements.get("image", 0)
+
+    # viewBox from the parsed root, else from the raw "<svg ...>" open tag.
+    vb_raw: Optional[str] = None
+    if root is not None:
+        vb_raw = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+        if vb_raw is None and root.tag == _XML_NS + "svg":
+            vb_raw = root.attrib.get("viewBox")
+    if vb_raw is None:
+        m = re.search(r"<svg\b((?:\"[^\"]*\"|'[^']*'|[^'\">])*)>", svg_text, re.IGNORECASE)
+        if m:
+            vb_raw = _attrs_of(m.group(1)).get("viewbox")
+    vb = _parse_viewbox(vb_raw)
+    rep.has_viewBox = vb is not None
+    rep.viewBox = vb
+
+    last_complete, root_close, saw_any = _scan_document(svg_text)
+    rep.last_good_offset = root_close if root_close is not None else last_complete
+
+    if rep.root_tag.lower() != "svg":
+        rep.warnings.append("root-not-svg")
+    truncated = root is None and not rep.closed and saw_any
+    if truncated:
+        rep.warnings.append("truncated")
+    rep.valid = root is not None and rep.root_tag.lower() == "svg" and rep.closed
+    return rep
+
+
+def _path_points(d: str) -> Optional[List[Tuple[float, float]]]:
+    """Absolute anchor + control points of one path ``d`` string.
+
+    Tracks the current point so relative commands (lower-case) are offset
+    correctly, expands implicit repeated parameter groups (and the M->L /
+    m->l implicit lineto rule), reflects control points for S/T, and parses
+    arc flags as single digits so packed forms like "a25,25 0 0150 50"
+    survive. Returns None when the data is malformed (coordinates before a
+    command, or a parameter group that runs out mid-way) so the caller can
+    skip the path instead of failing.
+    """
+    pts: List[Tuple[float, float]] = []
+    n = len(d)
+    i = 0
+    cx = cy = 0.0  # current point
+    sx = sy = 0.0  # subpath start
+    last_ctrl: Optional[Tuple[float, float]] = None  # last curve control point
+    cmd: Optional[str] = None
+
+    def skip_sep(pos: int) -> int:
+        while pos < n and (d[pos].isspace() or d[pos] == ","):
+            pos += 1
+        return pos
+
+    def number(pos: int) -> Optional[Tuple[float, int]]:
+        pos = skip_sep(pos)  # numbers may be space- or comma-separated
+        m = _NUMBER_RE.match(d, pos)
+        if not m:
+            return None
+        try:
+            return float(m.group(0)), m.end()
+        except ValueError:
+            return None
+
+    def flag(pos: int) -> Optional[Tuple[float, int]]:
+        # large-arc / sweep flags are single 0/1 digits; parsing them as
+        # full numbers would glue "0 1 50" packed as "0150" into 150.
+        if pos < n and d[pos] in "01":
+            return float(d[pos]), pos + 1
+        return None
+
+    while True:
+        i = skip_sep(i)
+        if i >= n:
+            return pts  # input cleanly exhausted; Z-terminated docs end here
+        if d[i].isalpha():
+            cmd = d[i]
+            i += 1
+        if cmd is None:
+            return None  # coordinates before any command
+        low = cmd.lower()
+        if low == "z":
+            cx, cy = sx, sy
+            pts.append((cx, cy))
+            last_ctrl = None
+            cmd = None  # a Z takes no parameters; require a fresh command
+            continue
+        first_group = True
+        while True:
+            rel = cmd.islower()
+            if low in ("m", "l"):
+                got_x = number(i)
+                if got_x is None:
+                    return None if first_group else pts
+                x, i = got_x
+                got_y = number(i)
+                if got_y is None:
+                    return None if first_group else pts
+                y, i = got_y
+                if rel:
+                    x, y = cx + x, cy + y
+                pts.append((x, y))
+                cx, cy = x, y
+                if low == "m":
+                    sx, sy = x, y
+                last_ctrl = None
+            elif low == "h":
+                got = number(i)
+                if got is None:
+                    return None if first_group else pts
+                x, i = got
+                cx = cx + x if rel else x
+                pts.append((cx, cy))
+                last_ctrl = None
+            elif low == "v":
+                got = number(i)
+                if got is None:
+                    return None if first_group else pts
+                y, i = got
+                cy = cy + y if rel else y
+                pts.append((cx, cy))
+                last_ctrl = None
+            elif low == "c":
+                vals = []
+                for _ in range(6):
+                    got = number(i)
+                    if got is None:
+                        return None if first_group else pts
+                    vals.append(got[0])
+                    i = got[1]
+                x1, y1, x2, y2, x, y = vals
+                if rel:
+                    x1, y1 = cx + x1, cy + y1
+                    x2, y2 = cx + x2, cy + y2
+                    x, y = cx + x, cy + y
+                pts.append((x1, y1))
+                pts.append((x2, y2))
+                pts.append((x, y))
+                cx, cy = x, y
+                last_ctrl = (x2, y2)
+            elif low == "s":
+                vals = []
+                for _ in range(4):
+                    got = number(i)
+                    if got is None:
+                        return None if first_group else pts
+                    vals.append(got[0])
+                    i = got[1]
+                x2, y2, x, y = vals
+                if rel:
+                    x2, y2 = cx + x2, cy + y2
+                    x, y = cx + x, cy + y
+                if last_ctrl is not None:
+                    x1, y1 = 2 * cx - last_ctrl[0], 2 * cy - last_ctrl[1]
+                else:
+                    x1, y1 = cx, cy
+                pts.append((x1, y1))
+                pts.append((x2, y2))
+                pts.append((x, y))
+                cx, cy = x, y
+                last_ctrl = (x2, y2)
+            elif low == "q":
+                vals = []
+                for _ in range(4):
+                    got = number(i)
+                    if got is None:
+                        return None if first_group else pts
+                    vals.append(got[0])
+                    i = got[1]
+                x1, y1, x, y = vals
+                if rel:
+                    x1, y1 = cx + x1, cy + y1
+                    x, y = cx + x, cy + y
+                pts.append((x1, y1))
+                pts.append((x, y))
+                cx, cy = x, y
+                last_ctrl = (x1, y1)
+            elif low == "t":
+                vals = []
+                for _ in range(2):
+                    got = number(i)
+                    if got is None:
+                        return None if first_group else pts
+                    vals.append(got[0])
+                    i = got[1]
+                x, y = vals
+                if rel:
+                    x, y = cx + x, cy + y
+                if last_ctrl is not None:
+                    x1, y1 = 2 * cx - last_ctrl[0], 2 * cy - last_ctrl[1]
+                else:
+                    x1, y1 = cx, cy
+                pts.append((x1, y1))
+                pts.append((x, y))
+                cx, cy = x, y
+                last_ctrl = (x1, y1)
+            elif low == "a":
+                vals = []
+                for _ in range(3):  # rx ry rot (flags are digits, read below)
+                    got = number(i)
+                    if got is None:
+                        return None if first_group else pts
+                    vals.append(got[0])
+                    i = got[1]
+                rx, ry, rot = vals
+                i = skip_sep(i)
+                got_laf = flag(i)
+                if got_laf is None:
+                    return None if first_group else pts
+                i = skip_sep(got_laf[1])
+                got_sf = flag(i)
+                if got_sf is None:
+                    return None if first_group else pts
+                i = got_sf[1]
+                got_x = number(i)
+                if got_x is None:
+                    return None if first_group else pts
+                x, i = got_x
+                got_y = number(i)
+                if got_y is None:
+                    return None if first_group else pts
+                y, i = got_y
+                if rel:
+                    x, y = cx + x, cy + y
+                pts.append((x, y))  # arc endpoints; the sweep bulge is not
+                cx, cy = x, y  # "drawn geometry" in the control-point model
+                last_ctrl = None
+            else:
+                return None  # command we do not understand (not in the
+                # MmLlHhVvCcSsQqTtAaZz set): skip the whole path.
+            # Implicit repetition: M/m subsequent groups behave as L/l.
+            if low == "m":
+                cmd = "l" if rel else "L"
+                low = "l"
+            first_group = False
+            i = skip_sep(i)
+            if i < n and d[i].isalpha():
+                break  # next command letter: leave the implicit loop
+            # Not enough input left for another group of this command?
+            # Loop again; the number() probes decide (partial tail -> the
+            # "return pts" paths above keep what we parsed for later groups).
+
+
+def _merge_box(
+    acc: Optional[List[float]], x0: float, y0: float, x1: float, y1: float
+) -> List[float]:
+    lo_x, hi_x = (x0, x1) if x0 <= x1 else (x1, x0)
+    lo_y, hi_y = (y0, y1) if y0 <= y1 else (y1, y0)
+    if acc is None:
+        return [lo_x, lo_y, hi_x, hi_y]
+    acc[0] = min(acc[0], lo_x)
+    acc[1] = min(acc[1], lo_y)
+    acc[2] = max(acc[2], hi_x)
+    acc[3] = max(acc[3], hi_y)
+    return acc
+
+
+def _primitive_boxes(svg_text: str) -> Optional[List[float]]:
+    """Boxes of simple shapes: rect, circle, ellipse, line, polyline, polygon.
+
+    Real model output mixes these with <path>; ignoring them would shrink
+    the content bbox of otherwise-valid documents. Coordinates are taken in
+    user space — transforms are NOT composed (that would be a renderer in
+    disguise, §5). Malformed shapes are skipped, never fatal.
+    """
+    acc: Optional[List[float]] = None
+    for m in _PRIMITIVE_RE.finditer(svg_text):
+        name = m.group(1).lower()
+        attrs = _attrs_of(m.group(2))
+        try:
+            if name == "rect":
+                x = float(attrs.get("x", "0"))
+                y = float(attrs.get("y", "0"))
+                w = float(attrs["width"])
+                h = float(attrs["height"])
+            elif name == "circle":
+                r = float(attrs["r"])
+                cx = float(attrs.get("cx", "0"))
+                cy = float(attrs.get("cy", "0"))
+                x, y, w, h = cx - r, cy - r, 2 * r, 2 * r
+            elif name == "ellipse":
+                rx = float(attrs["rx"])
+                ry = float(attrs["ry"])
+                cx = float(attrs.get("cx", "0"))
+                cy = float(attrs.get("cy", "0"))
+                x, y, w, h = cx - rx, cy - ry, 2 * rx, 2 * ry
+            elif name == "line":
+                x1 = float(attrs.get("x1", "0"))
+                y1 = float(attrs.get("y1", "0"))
+                x2 = float(attrs.get("x2", "0"))
+                y2 = float(attrs.get("y2", "0"))
+                x, y = min(x1, x2), min(y1, y2)
+                w, h = abs(x2 - x1), abs(y2 - y1)
+            else:  # polyline / polygon
+                nums = [float(v) for v in _NUMBER_RE.findall(attrs.get("points", ""))]
+                if len(nums) < 4:
+                    continue
+                xs = nums[0::2]
+                ys = nums[1::2]
+                x, y = min(xs), min(ys)
+                w, h = max(xs) - min(xs), max(ys) - min(ys)
+        except (KeyError, ValueError):
+            continue  # malformed primitive: skip
+        if w < 0 or h < 0:
+            continue
+        acc = _merge_box(acc, x, y, x + w, y + h)
+    return acc
+
+
+def content_bbox(svg_text: str) -> Optional[Box]:
+    """(x0, y0, x1, y1) of the drawn geometry, stdlib only, never raises.
+
+    Primary source is path data: every anchor AND bezier control point of
+    every ``d="..."`` attribute (arc *endpoints* are included; the arc
+    bulge between endpoints is not — this is the coordinate-extent model of
+    §5, not a rasteriser). Absolute vs relative commands are tracked
+    against the current point, so "c 5 5 20 20 30 30" contributes the
+    absolute points it actually paints towards. Simple primitives (rect,
+    circle, ellipse, line, polyline, polygon) are folded in as well because
+    real output mixes them with paths. Malformed path/shape data is skipped
+    per-item; transforms and <use> indirection are not composed. Returns
+    None when no geometry was found.
+    """
+    if not svg_text:
+        return None
+    acc: Optional[List[float]] = None
+    stripped = _COMMENT_RE.sub("", svg_text)
+    for m in _D_ATTR_RE.finditer(stripped):
+        d = m.group(1) if m.group(1) is not None else m.group(2)
+        if not d:
+            continue
+        pts = _path_points(d)
+        if not pts:
+            continue  # malformed or empty: skip this path, never fatal
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        acc = _merge_box(acc, min(xs), min(ys), max(xs), max(ys))
+    pbox = _primitive_boxes(stripped)
+    if pbox is not None:
+        acc = _merge_box(acc, pbox[0], pbox[1], pbox[2], pbox[3])
+    if acc is None:
+        return None
+    return acc[0], acc[1], acc[2], acc[3]
+
+
+def aspect_err_ink(
+    svg_box: Optional[Box], ink_box: Optional[Box]
+) -> Optional[float]:
+    """Relative difference between the aspect ratios of two boxes.
+
+    aspect_err_ink = |aspect(svg_box) - aspect(ink_box)| / aspect(ink_box)
+    with aspect = width / height. This is the Tier-1 discriminator of §5:
+    wrong-scale output from the tiling path shows up here, while a merely
+    half-scale (same-aspect) result scores ~0. Returns None when either box
+    is missing or degenerate (zero width/height), so a caller can
+    distinguish "not measurable" from "measured perfect".
+    """
+
+    def aspect(box: Optional[Box]) -> Optional[float]:
+        if box is None:
+            return None
+        try:
+            x0, y0, x1, y1 = box
+        except (TypeError, ValueError):
+            return None
+        w = x1 - x0
+        h = y1 - y0
+        if w <= 0 or h <= 0:
+            return None
+        return w / h
+
+    a_svg = aspect(svg_box)
+    a_ink = aspect(ink_box)
+    if a_svg is None or a_ink is None:
+        return None
+    return abs(a_svg - a_ink) / a_ink
+
+
+def tidy(svg_text: str) -> TidyResult:
+    """Trim an SVG document to its provably-safe subset. ONLY:
+
+    (a) drop everything after the LAST ``</svg>`` (post-root chatter from
+        the model or a code-fence);
+    (b) remove ``<!-- -->`` comments;
+    (c) collapse whitespace that sits entirely BETWEEN tags (``>   <``).
+
+    It never rewrites ``d=`` geometry and never touches any attribute value
+    or non-whitespace text content, so
+    ``parse_and_validate(tidy(x)).valid == parse_and_validate(x).valid``.
+    Truncated documents (no ``</svg>`` at all) are only comment-stripped
+    and gap-collapsed, never cut, so a later resume/stitch still sees the
+    partial geometry.
+    """
+    if svg_text is None:
+        svg_text = ""
+    before = svg_text
+    bytes_before = len(svg_text.encode("utf-8"))
+    text = svg_text
+
+    # Comment spans first, so (a) can ignore a literal "</svg>" that lives
+    # inside a trailing comment instead of cutting the document in half.
+    comment_spans = [(m.start(), m.end()) for m in _COMMENT_RE.finditer(text)]
+
+    def in_comment(pos: int) -> bool:
+        return any(a <= pos < b for a, b in comment_spans)
+
+    # (a) drop everything after the last real </svg>
+    last_close = None
+    for m in _SVG_CLOSE_RE.finditer(text):
+        if not in_comment(m.start()):
+            last_close = m
+    if last_close is not None:
+        text = text[: last_close.end()]
+
+    # (b) remove comments (recomputed on the possibly-shortened text)
+    text = _COMMENT_RE.sub("", text)
+
+    # (c) collapse inter-tag whitespace only
+    text = re.sub(r">\s+<", "><", text)
+
+    bytes_after = len(text.encode("utf-8"))
+    return TidyResult(
+        text=text,
+        bytes_before=bytes_before,
+        bytes_after=bytes_after,
+        trimmed=text != before,
+    )
+
+
+def _text_sample(svg_text: str, cap: int) -> str:
+    """Plain-text content of <text> elements, truncated to cap chars.
+
+    This is exactly the channel through which a traced screenshot of an
+    agent transcript smuggles <|im_start|> into the digest (§8), so the
+    digest runs it through _scrub_control_seqs before returning it.
+    """
+    if cap <= 0:
+        return ""
+    chunks: List[str] = []
+    for m in _TEXT_ELEM_RE.finditer(svg_text):
+        inner = re.sub(r"<[^>]+>", " ", m.group(1))
+        inner = html.unescape(inner)
+        inner = re.sub(r"\s+", " ", inner).strip()
+        if inner:
+            chunks.append(inner)
+    joined = " ".join(chunks)
+    return joined[:cap]
+
+
+def digest(svg_text: str, rep: SvgReport, *, max_bytes: int = 1536) -> dict:
+    """Small agent-facing structural summary of the document (§3.1).
+
+    The result always serialises with json.dumps to <= max_bytes. When the
+    full summary does not fit, fields are dropped/shrunk in this documented
+    priority order (least important first):
+
+      1. <text> sample          (1536 -> 256 -> 64 -> dropped)
+      2. n_elements             (all -> top 8 -> top 6 -> dropped)
+      3. warnings               (all -> 6 -> 4 -> 3 -> 2 -> 1 -> dropped;
+                                 each string capped 200 -> 120 -> 80 -> 60 ->
+                                 48 -> 32 chars)
+      4. viewBox / has_viewBox
+      5. content_bbox
+      6. n_elements kept-alive flags (has_viewBox), then bytes
+      7. everything except {valid, closed, root_tag, n_paths, n_image_elems,
+         truncated_at}, and finally the root_tag string itself shrinks.
+
+    Every string value (keys from the document, warnings, the text sample,
+    the root tag) goes through _scrub_control_seqs, so the serialised
+    digest contains neither "<|" nor "|>" no matter what the traced input
+    contained. rep may be None (parsed from svg_text on demand).
+    """
+    if svg_text is None:
+        svg_text = ""
+    if rep is None:
+        rep = parse_and_validate(svg_text)
+
+    def build(
+        text_cap: int,
+        elem_limit: Optional[int],
+        warn_limit: Optional[int],
+        warn_len: int,
+        keep_view: bool,
+        keep_bbox: bool,
+        keep_extra: bool,
+        root_len: int,
+    ) -> dict:
+        d: dict = {}
+        d["root_tag"] = _scrub_control_seqs(rep.root_tag[:root_len]) or None
+        d["valid"] = bool(rep.valid)
+        d["closed"] = bool(rep.closed)
+        d["n_paths"] = int(rep.n_paths)
+        d["n_image_elems"] = int(rep.n_image_elems)
+        if "truncated" in rep.warnings:
+            d["truncated_at"] = int(rep.last_good_offset)
+        if keep_view:
+            d["has_viewBox"] = bool(rep.has_viewBox)
+            d["viewBox"] = list(rep.viewBox) if rep.viewBox else None
+        if keep_bbox:
+            d["content_bbox"] = list(rep.content_bbox) if rep.content_bbox else None
+        if keep_extra:
+            d["bytes"] = len(svg_text.encode("utf-8"))
+        if elem_limit and rep.n_elements:
+            items = sorted(
+                rep.n_elements.items(), key=lambda kv: (-kv[1], str(kv[0]))
+            )[:elem_limit]
+            d["n_elements"] = {_scrub_control_seqs(str(k)): int(v) for k, v in items}
+        if warn_limit and rep.warnings:
+            ws = [_scrub_control_seqs(w[:warn_len]) for w in rep.warnings]
+            d["warnings"] = ws[:warn_limit]
+        if text_cap:
+            sample = _scrub_control_seqs(_text_sample(svg_text, text_cap))
+            if sample:
+                d["text_sample"] = sample
+        return d
+
+    def size(d: dict) -> int:
+        return len(json.dumps(d))
+
+    # (text_cap, elem_limit, warn_limit, warn_len, view, bbox, extra, root);
+    # a 0 for text_cap/elem_limit/warn_limit means "field dropped entirely".
+    stages = [
+        (1536, 999, 999, 200, True, True, True, 128),
+        (256, 8, 6, 120, True, True, True, 128),
+        (64, 6, 4, 80, True, True, True, 64),
+        (0, 6, 3, 60, True, True, True, 64),
+        (0, 0, 3, 48, True, True, False, 48),
+        (0, 0, 2, 48, True, False, False, 48),
+        (0, 0, 1, 32, False, False, False, 32),
+        (0, 0, 0, 0, False, False, False, 16),
+        (0, 0, 0, 0, False, False, False, 4),
+    ]
+    out = build(*stages[0])
+    for stage in stages[1:]:
+        if size(out) <= max_bytes:
+            break
+        out = build(*stage)
+    # Last resort for pathological max_bytes: shed keys from the tail
+    # (insertion order runs most-important-first) until it fits.
+    while size(out) > max_bytes and out:
+        out.pop(next(reversed(list(out.keys()))), None)
+    return out

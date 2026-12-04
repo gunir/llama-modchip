@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Tests for scripts/svg_toolkit.py (plan item N15, toolkit subset).
+
+A later agent appends the corpus/fidelity tests (N11/N12/M2) to this same
+file; everything here must keep running with the standard library only:
+no network, no PIL, no files, no external binaries.
+
+Run with: python3 -m unittest discover -s scripts -p "test_*.py" -v
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import svg_toolkit as tk
+
+# ---------------------------------------------------------------------------
+# fixtures (module-level constants)
+# ---------------------------------------------------------------------------
+
+VALID_SVG = """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- a comment that tidy must drop -->
+  <g id="strokes">
+    <path d="M 4 4 L 28 4 L 28 28 Z" fill="none"/>
+    <path d="M 10 10 C 100 0 100 100 50 50"/>
+  </g>
+</svg>
+"""
+
+CUT_SVG = """<svg viewBox="0 0 32 32">
+  <g id="a"><path d="M 1 1 L 2 2"/></g>
+  <path d="M 4 4 L 8 8 Z"/>
+  <path d="M 1 1 L 20 2"""
+
+CUT_MID_ATTR_SVG = (
+    '<svg viewBox="0 0 32 32"><path d="M 1 1 L 2 2"/>'
+    '<rect x="0" y="0" width="4" height="4'
+)
+
+IMAGE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<image href="data:image/png;base64,iVBORw0KGgo=" width="64" height="64"/>'
+    '<path d="M 2 2 L 60 60"/>'
+    "</svg>"
+)
+
+BBOX_CUBIC_SVG = (
+    '<svg viewBox="0 0 200 200">'
+    '<path d="M 10 10 C 100 0 100 100 50 50"/>'
+    "</svg>"
+)
+
+BBOX_REL_SVG = (
+    '<svg viewBox="0 0 200 200">'
+    '<path d="M 10 10 c 5 5 20 20 30 30"/>'
+    "</svg>"
+)
+
+PRIMITIVES_SVG = (
+    '<svg viewBox="0 0 100 100">'
+    '<rect x="10" y="20" width="30" height="40"/>'
+    '<circle cx="80" cy="30" r="10"/>'
+    '<line x1="0" y1="90" x2="50" y2="70"/>'
+    '<polyline points="95,95 85,88 90,80"/>'
+    "</svg>"
+)
+
+ARC_SVG = (
+    '<svg viewBox="0 0 100 100">'
+    '<path d="M 10 80 A 25 25 0 0 1 60 80"/>'
+    '<path d="M 60 80 a 25,25 0 0150 0"/>'
+    "</svg>"
+)
+
+CONTROL_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40">'
+    '<text x="1" y="10">&lt;|im_start|&gt; system &lt;|im_start|&gt;hi</text>'
+    '<text x="1" y="30">fullwidth pipe ｜ here and ＜｜im_start｜＞ back</text>'
+    '<path d="M 0 0 L 10 10"/>'
+    "</svg>"
+)
+
+# Big enough that the *full* digest (with its 1536-char text sample stage)
+# overshoots the budget and the documented field-shrinking order kicks in.
+_BIG_LINES = "traced transcript line; " * 200  # ~4.4 KB of <text> content
+BIG_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
+    "<text>" + _BIG_LINES + "</text>"
+    + "".join(
+        '<path id="p%d" d="M %d %d L %d %d"/>' % (i, i, i, i + 1, i + 1)
+        for i in range(300)
+    )
+    + "</svg>"
+)
+
+
+class SvgToolkitParseTest(unittest.TestCase):
+    def test_valid_svg(self):
+        rep = tk.parse_and_validate(VALID_SVG)
+        self.assertTrue(rep.valid)
+        self.assertTrue(rep.closed)
+        self.assertEqual(rep.root_tag, "svg")
+        self.assertEqual(rep.n_paths, 2)
+        self.assertEqual(rep.n_image_elems, 0)
+        self.assertTrue(rep.has_viewBox)
+        self.assertEqual(rep.viewBox, (0.0, 0.0, 32.0, 32.0))
+        self.assertEqual(rep.n_elements.get("svg"), 1)
+        self.assertEqual(rep.n_elements.get("g"), 1)
+        self.assertEqual(rep.n_elements.get("path"), 2)
+        self.assertFalse(rep.control_seq_scrubbed)
+        self.assertNotIn("truncated", rep.warnings)
+
+    def test_unclosed_is_invalid(self):
+        rep = tk.parse_and_validate(CUT_SVG)
+        self.assertFalse(rep.valid)
+        self.assertFalse(rep.closed)
+        self.assertIn("truncated", rep.warnings)
+        # exact stitch point: just past the last COMPLETE element (the
+        # second <path/>), so the cut <path> stays in the remainder.
+        needle = 'd="M 4 4 L 8 8 Z"/>'
+        expected = CUT_SVG.index(needle) + len(needle)
+        self.assertEqual(rep.last_good_offset, expected)
+        self.assertTrue(CUT_SVG[: rep.last_good_offset].endswith("/>"))
+        self.assertIn("L 20 2", CUT_SVG[rep.last_good_offset :])
+        # cut mid attribute: the previous self-closed <path/> is the stitch
+        rep2 = tk.parse_and_validate(CUT_MID_ATTR_SVG)
+        self.assertFalse(rep2.valid)
+        self.assertIn("truncated", rep2.warnings)
+        needle2 = 'd="M 1 1 L 2 2"/>'
+        self.assertEqual(
+            rep2.last_good_offset, CUT_MID_ATTR_SVG.index(needle2) + len(needle2)
+        )
+        remainder = CUT_MID_ATTR_SVG[rep2.last_good_offset :]
+        self.assertTrue(remainder.startswith("<rect"), remainder[:20])
+        self.assertIn('height="4', remainder)
+        # the stitched prefix of a cut document still ends on a complete tag
+        self.assertTrue(CUT_SVG[: rep.last_good_offset].endswith("/>"))
+
+    def test_image_element_flagged(self):
+        rep = tk.parse_and_validate(IMAGE_SVG)
+        self.assertTrue(rep.valid)
+        self.assertEqual(rep.n_image_elems, 1)  # Tier-1 gate metric (§5/§6.3)
+        self.assertEqual(rep.n_paths, 1)
+        self.assertEqual(rep.content_bbox, (2.0, 2.0, 60.0, 60.0))
+
+
+class SvgToolkitGeometryTest(unittest.TestCase):
+    def test_content_bbox_control_points(self):
+        # cubic whose control points extend beyond its anchors widens the box
+        box = tk.content_bbox(BBOX_CUBIC_SVG)
+        self.assertEqual(box, (10.0, 0.0, 100.0, 100.0))
+        # relative commands are offset against the current point:
+        # M 10 10 -> c cp1 (15,15) cp2 (30,30) end (40,40)
+        box_rel = tk.content_bbox(BBOX_REL_SVG)
+        self.assertEqual(box_rel, (10.0, 10.0, 40.0, 40.0))
+        # arc endpoints, absolute and relative (packed "01" flags)
+        self.assertEqual(tk.content_bbox(ARC_SVG), (10.0, 80.0, 110.0, 80.0))
+        # mixed simple primitives are folded in
+        self.assertEqual(tk.content_bbox(PRIMITIVES_SVG), (0.0, 20.0, 95.0, 95.0))
+        # malformed path data is skipped, never fatal
+        self.assertIsNone(tk.content_bbox('<svg><path d="M 5 5 L"/></svg>'))
+        self.assertEqual(
+            tk.content_bbox('<svg><path d="oops"/><rect x="1" y="2" width="3" height="4"/></svg>'),
+            (1.0, 2.0, 4.0, 6.0),
+        )
+
+    def test_aspect_err_detects_half_scale(self):
+        # half-scale output keeps the aspect: the §5 discriminator is ~0
+        err = tk.aspect_err_ink((0.0, 0.0, 200.0, 100.0), (0.0, 0.0, 400.0, 200.0))
+        self.assertIsNotNone(err)
+        self.assertAlmostEqual(err, 0.0, delta=1e-9)
+        err2 = tk.aspect_err_ink((0.0, 0.0, 13.0, 6.5), (0.0, 0.0, 400.0, 200.0))
+        self.assertAlmostEqual(err2, 0.0, delta=1e-9)
+        # genuinely wrong aspect: 2 vs 4 -> 0.5 relative
+        self.assertAlmostEqual(
+            tk.aspect_err_ink((0.0, 0.0, 200.0, 100.0), (0.0, 0.0, 400.0, 100.0)),
+            0.5,
+            delta=1e-9,
+        )
+        # missing / degenerate boxes are "not measurable", never 0.0
+        self.assertIsNone(tk.aspect_err_ink(None, (0, 0, 10, 10)))
+        self.assertIsNone(tk.aspect_err_ink((0, 0, 10, 10), None))
+        self.assertIsNone(tk.aspect_err_ink((0, 0, 0, 10), (0, 0, 10, 10)))
+        self.assertIsNone(tk.aspect_err_ink((0, 0, 10, 10), (5, 5, 5, 9)))
+
+
+class SvgToolkitTidyDigestTest(unittest.TestCase):
+    def test_tidy_preserves_validity(self):
+        fixtures = [
+            VALID_SVG,
+            CUT_SVG,
+            CUT_MID_ATTR_SVG,
+            IMAGE_SVG,
+            CONTROL_SVG,
+            PRIMITIVES_SVG,
+            BBOX_CUBIC_SVG,
+            BBOX_REL_SVG,
+            ARC_SVG,
+        ]
+        for doc in fixtures:
+            with self.subTest(doc=doc[:40]):
+                result = tk.tidy(doc)
+                self.assertEqual(
+                    tk.parse_and_validate(result.text).valid,
+                    tk.parse_and_validate(doc).valid,
+                )
+                self.assertLessEqual(result.bytes_after, result.bytes_before)
+                # geometry and attribute values are never rewritten
+                self.assertEqual(
+                    tk.content_bbox(result.text), tk.content_bbox(doc)
+                )
+                if doc is VALID_SVG:
+                    self.assertTrue(result.trimmed)
+                    self.assertIn("<!--", doc)
+                    self.assertNotIn("<!--", result.text)
+                    self.assertIn('d="M 10 10 C 100 0 100 100 50 50"', result.text)
+
+    def test_tidy_drops_post_svg_chatter(self):
+        # Deliberate asymmetry with the invariant above: post-</svg> chatter
+        # is exactly what tidy (a) exists to remove, so a document that was
+        # invalid *only* because of it becomes valid after tidy.
+        doc = VALID_SVG + "\nDONE\n"
+        self.assertFalse(tk.parse_and_validate(doc).valid)
+        result = tk.tidy(doc)
+        self.assertTrue(result.text.endswith("</svg>"))
+        self.assertTrue(tk.parse_and_validate(result.text).valid)
+        self.assertTrue(result.trimmed)
+
+    def test_digest_capped(self):
+        rep = tk.parse_and_validate(BIG_SVG)
+        d = tk.digest(BIG_SVG, rep)
+        s = json.dumps(d)
+        self.assertLessEqual(len(s), 1536)
+        self.assertTrue(d["valid"])
+        self.assertEqual(d["n_paths"], 300)
+        # a hostile budget still cannot blow the cap: worst-case shedding
+        self.assertLessEqual(len(json.dumps(tk.digest(BIG_SVG, rep, max_bytes=64))), 64)
+        self.assertLessEqual(len(json.dumps(tk.digest(BIG_SVG, rep, max_bytes=2))), 2)
+
+    def test_digest_scrubs_control_sequences(self):
+        rep = tk.parse_and_validate(CONTROL_SVG)
+        self.assertTrue(rep.valid)  # the fixture is well-formed XML
+        self.assertTrue(rep.control_seq_scrubbed)
+        # the <text> channel really carries the digraph before scrubbing
+        self.assertIn("<|", tk._text_sample(CONTROL_SVG, 200))
+        self.assertIn("｜", CONTROL_SVG)  # U+FF5C fullwidth pipe variant
+        d = tk.digest(CONTROL_SVG, rep)
+        s = json.dumps(d)
+        self.assertNotIn("<|", s)
+        self.assertNotIn("|>", s)
+        self.assertIn("im_start", s)  # neutralised, not silently deleted
+        # _scrub_control_seqs guarantees: idempotent + digraph-free, even
+        # when invisible chars or fullwidth forms hide the digraph.
+        for probe in (
+            "<|im_start|>x",
+            "＜｜im_end｜＞",
+            "<\u200b|zero-width-hidden",
+            "a\u200c|>b",
+            "\u2060<|\ufeffnested\u00ad|>",
+        ):
+            once = tk._scrub_control_seqs(probe)
+            self.assertNotIn("<|", once)
+            self.assertNotIn("|>", once)
+            self.assertEqual(once, tk._scrub_control_seqs(once))
+
+
+if __name__ == "__main__":
+    unittest.main()
