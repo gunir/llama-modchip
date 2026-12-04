@@ -30,7 +30,11 @@ Server lifecycle (plan §3.2): the state carrier is run/svg_server.pid
 (validated with kill -0 — a stale file never blocks a restart), the log
 logs/svg_server.log carries the §6.5 provenance proof (needs -lv 4, emitted by
 scripts/start_svg_server.sh), and run/svg_server.lock (flock) serialises agents
-(single-flight; the idle reaper skips a BUSY server).
+(single-flight; the idle reaper skips a BUSY server).  logs/svg_server.log is
+rotated to .1 (single generation) on every launch THIS module performs, so the
+provenance parse only ever has to describe the session that is running now,
+and run/svg_server.start.lock (a second, distinct lock) makes the ABSENT ->
+launch sequence single-flight.
 """
 
 from __future__ import annotations
@@ -133,9 +137,37 @@ MEDIA_MARKER_DEFAULT = "<__media__>"
 LOG_IMAGE_RE = re.compile(r"image_size[ :=]+\s*(\d+)")
 LOG_TILES_RE = re.compile(r"preproc_tiles:\s*(\d+)\s*-\s*(\d+)")
 
+#: MAJOR 2: how much of logs/svg_server.log one provenance parse is allowed
+#: to read.  The server runs -lv 4 and writes per-batch debug lines, so a
+#: single 30 K-token trace can push the log past a MiB; f.read() of the whole
+#: file on every `status`/`run` was the cost.  The §6.5 hparams block is
+#: ~200 contiguous bytes (mtmd-model.cpp:1392..1413 print it in one go), so
+#: 1 MiB around the block is ample: read_provenance() reads the LAST 1 MiB and,
+#: if the block is not in it, the FIRST 1 MiB — which is where it lives,
+#: because _launch_server() truncates/rotates the log at every fresh launch.
+#: Override: MODCHIP_SVG_LOG_WINDOW_BYTES (a bigger value only costs memory).
+LOG_TAIL_BYTES_DEFAULT = 1 << 20
+
 #: exit code for every "refuse, do not proceed" path (systemd EX_TEMPFAIL,
 #: plan §8: RAM gate / identity / provenance refusals).
 EXIT_REFUSE = 75
+
+#: MAJOR 5: the piece of RAM that is NOT yet allocated when a request starts —
+#: the mtmd compute buffer for the 2048-px single view.  MEASURED 18868 MiB
+#: at the 2048 view (1213 MiB at 1024; step-4 notes item 4, re-measured in
+#: step 8: MemAvailable 43.7 GiB -> 25.8 GiB across the FIRST image request).
+#: 18868 MiB = 18.43 GiB, rounded up to 18.5 GiB here.  The launch-time gate
+#: (MIN_FREE_GIB_DEFAULT) already assumes it; this constant is re-checked at
+#: REQUEST time because `svg start` and the request can be hours apart and a
+#: chat model may have moved in between.  Override: MODCHIP_SVG_MIN_FREE_GIB_REQUEST
+#: (0 disables the request-time gate; there is no launch-time equivalent —
+#: MODCHIP_SVG_MIN_FREE_GIB owns that one).
+REQUEST_GRAPH_GIB_DEFAULT = 18.5
+
+#: MINOR 7: the size the CLI/MCP docs promise for the `run --json` envelope
+#: ("<=1.6 KB").  1.6 KiB = 1638.4 B; the code must guarantee 1638 B, so that
+#: is the hard number used and re-tested after every degradation step.
+ENVELOPE_MAX_BYTES = 1638
 
 HELP_RECLAIM = (
     "Reclaim RAM first: ./modchip stop (chat server), close browsers, or run\n"
@@ -199,6 +231,17 @@ def lock_file() -> str:
     return os.path.join(pid_dir(), "svg_server.lock")
 
 
+def start_lock_file() -> str:
+    """MAJOR 4: launch serialisation.  Deliberately a DIFFERENT file from the
+    request lock — see _start_lock() for why taking run/svg_server.lock here
+    would deadlock."""
+    return os.path.join(pid_dir(), "svg_server.start.lock")
+
+
+def prepared_dir() -> str:
+    return os.path.join(pid_dir(), "prepared")
+
+
 def activity_file() -> str:
     return os.path.join(pid_dir(), "svg_server.activity")
 
@@ -241,6 +284,15 @@ def timeout_s_default() -> float:
 
 def media_marker_env() -> str:
     return os.environ.get("MODCHIP_SVG_MEDIA_MARKER") or MEDIA_MARKER_DEFAULT
+
+
+def log_window_bytes() -> int:
+    return int(os.environ.get("MODCHIP_SVG_LOG_WINDOW_BYTES") or LOG_TAIL_BYTES_DEFAULT)
+
+
+def min_request_free_gib() -> float:
+    return float(os.environ.get("MODCHIP_SVG_MIN_FREE_GIB_REQUEST")
+                 or REQUEST_GRAPH_GIB_DEFAULT)
 
 
 # ------------------------------------------------------------- small utils --
@@ -290,8 +342,28 @@ def is_port_up(p: int, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
         return False
 
 
-def lock_held(path: Optional[str] = None) -> bool:
-    """True when some process holds run/svg_server.lock (BUSY, plan §3.2)."""
+#: fds of a lock file THIS process holds, fd -> path.  flock() locks are owned
+#: by the open file description, not the process: probing with a second fd
+#: always fails while we hold the first one, so lock_held() used to answer
+#: BUSY to raster_to_svg()'s own status call (MINOR 5 — and that made
+#: ensure_svg_server() skip the reaper spawn from inside a live request).
+#: The registry lets lock_held(ignore_self=True) tell "we are the holder" from
+#: "someone else is".
+_HELD_LOCKS: Dict[int, str] = {}
+
+
+def _held_here(path: str) -> bool:
+    want = os.path.realpath(path)
+    return any(os.path.realpath(p) == want for p in _HELD_LOCKS.values())
+
+
+def lock_held(path: Optional[str] = None, ignore_self: bool = False) -> bool:
+    """True when some process holds run/svg_server.lock (BUSY, plan §3.2).
+
+    ignore_self=True (MINOR 5): when THIS process is the holder, answer False
+    — the caller is not waiting on anybody, so it must not be told the server
+    is busy because of its own request.
+    """
     path = path or lock_file()
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -301,6 +373,8 @@ def lock_held(path: Optional[str] = None) -> bool:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            if ignore_self and _held_here(path):
+                return False  # the holder is us: not a contention signal
             return True
         fcntl.flock(fd, fcntl.LOCK_UN)
         return False
@@ -398,28 +472,80 @@ def assert_server_identity(p: int) -> str:
 
 # ---------------------------------------------------------- provenance -----
 
+def _read_log_window(path: str, *, from_end: bool, max_bytes: int) -> str:
+    """Bounded read of one window of the log (MAJOR 2).  A partial first/last
+    line is irrelevant: the §6.5 block is ~200 contiguous bytes and both
+    windows are far larger."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return ""
+    n = min(size, max(1, int(max_bytes)))
+    try:
+        with open(path, "rb") as f:
+            if from_end and size > n:
+                f.seek(size - n)
+            data = f.read(n)
+    except OSError:
+        return ""
+    if from_end and size > n:
+        # the window starts mid-line: drop the fragment so a split token
+        # cannot be mistaken for a hparams line
+        nl = data.find(b"\n")
+        data = data[nl + 1:] if nl >= 0 else b""
+    return data.decode("utf-8", "replace")
+
+
+def _parse_provenance(text: str) -> Dict[str, Any]:
+    """One bounded window of log text -> {"image_size", "tiles", "tiles_line_seen"}.
+
+    BLOCKER 2 windowing: `preproc_tiles:` is printed ONLY when max_tiles > 0,
+    so "absence proves tiles == 0" is only meaningful for the session that is
+    running now.  The two lines come from the SAME contiguous hparams block
+    (mtmd-model.cpp:1392 prints image_size, :1410-1413 prints preproc_tiles
+    right after it), so a tiles line that appears BEFORE the last image_size
+    line belongs to an EARLIER session in the same appended log — which is
+    exactly the false positive that used to kill a correct 2048 server.
+    """
+    out: Dict[str, Any] = {"image_size": None, "tiles": 0, "tiles_line_seen": False}
+    last = None
+    for m in LOG_IMAGE_RE.finditer(text):
+        last = m
+    if last is None:
+        return out
+    out["image_size"] = int(last.group(1))
+    window = text.rfind("\n", 0, last.start()) + 1   # start of that image_size LINE
+    for m in LOG_TILES_RE.finditer(text, window):
+        out["tiles_line_seen"] = True
+        out["tiles"] = int(m.group(2))
+    return out
+
+
 def read_provenance(path: Optional[str] = None) -> Dict[str, Any]:
     """Parse logs/svg_server.log per §6.5 (adjusted regexes).
 
     Returns {"image_size": int|None, "tiles": int, "tiles_line_seen": bool}.
-    tiles==0 is proven by the ABSENCE of the preproc_tiles line (step-4 note);
-    if the line exists, its SECOND number (max) is the tile count.
+    tiles==0 is proven by the ABSENCE of the preproc_tiles line WITHIN the
+    current session (step-4 note); if the line exists, its SECOND number
+    (max) is the tile count.
+
+    The read is BOUNDED (MAJOR 2): the last MODCHIP_SVG_LOG_WINDOW_BYTES
+    (1 MiB default), and only if that window carries no image_size line, the
+    first window as well.  That is sufficient because the hparams block is
+    contiguous per load and _launch_server() rotates the log at every fresh
+    launch, so the block of the session that is running now sits at the head
+    until it scrolls out of the tail window — one of the two windows always
+    contains it for a helper-managed server.
     """
     path = path or log_path()
-    out: Dict[str, Any] = {"image_size": None, "tiles": 0, "tiles_line_seen": False}
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except OSError:
-        return out
-    sizes = LOG_IMAGE_RE.findall(text)
-    if sizes:
-        out["image_size"] = int(sizes[-1])
-    tiles = LOG_TILES_RE.findall(text)
-    if tiles:
-        out["tiles_line_seen"] = True
-        out["tiles"] = int(tiles[-1][1])
-    return out
+    window = log_window_bytes()
+    tail = _read_log_window(path, from_end=True, max_bytes=window)
+    prov = _parse_provenance(tail)
+    if prov["image_size"] is None:
+        head = _read_log_window(path, from_end=False, max_bytes=window)
+        if head != tail:
+            prov = _parse_provenance(head)
+    return prov
 
 
 def assert_provenance(path: Optional[str] = None) -> Dict[str, Any]:
@@ -469,7 +595,10 @@ def svg_server_status() -> str:
         return "STARTING"
     if prov["image_size"] != 2048 or prov["tiles"] != 0:
         return "DEAD"
-    return "BUSY" if lock_held() else "READY"
+    # MINOR 5: ignore_self — when the caller IS the request that holds
+    # run/svg_server.lock, this process is not waiting on anybody; reporting
+    # BUSY made ensure_svg_server() return early and skip the reaper spawn.
+    return "BUSY" if lock_held(ignore_self=True) else "READY"
 
 
 def _verify_artefacts() -> None:
@@ -507,17 +636,49 @@ def _check_binary() -> None:
             "compiled in) — run scripts/build_svg_engine.sh" % binp, 1)
 
 
+def _rotate_log() -> None:
+    """BLOCKER 2 / MAJOR 2: bound logs/svg_server.log at a FRESH launch.
+
+    The server opens the log in append mode and nothing ever truncated it, so
+    a previous session's `preproc_tiles: 2 - 9` (printed only by a 1024-px /
+    tiled load) outlived that session and poisoned the provenance read of the
+    next one — and the file grew without bound.  One generation of history is
+    kept as .1 for post-mortems; the previous .1 dies in the replace.
+
+    Truncating while another process holds the fd would be lost (the kernel
+    writes at the saved offset), which is why this runs BEFORE the spawn and
+    only for a server we are about to start.
+    """
+    p = log_path()
+    try:
+        if os.path.getsize(p) > 0:
+            os.replace(p, p + ".1")
+    except OSError:
+        pass  # a log we cannot rotate is not a reason to refuse a start
+
+
 def _launch_server() -> int:
     """Spawn scripts/start_svg_server.sh detached; OUR pid file records the
-    server pid (the script execs, so bash's pid becomes llama-server's)."""
+    server pid (the script execs, so bash's pid becomes llama-server's).
+
+    Called with run/svg_server.start.lock held (MAJOR 4).  A pid file whose pid
+    is ALIVE is never overwritten: that would orphan a resident ~23 GiB server
+    that nothing can stop any more (the whole MAJOR 4 failure)."""
     os.makedirs(os.path.dirname(log_path()), exist_ok=True)
     os.makedirs(pid_dir(), exist_ok=True)
+    live = read_pid(pid_file())
+    if live is not None and is_pid_alive(live):
+        raise HelperError(
+            "refusing to overwrite %s: pid %d is alive — the svg server is "
+            "already running (or starting). ./modchip svg status"
+            % (pid_file(), live), EXIT_REFUSE)
     env = dict(os.environ)
     env.setdefault("WORKSPACE_DIR", workspace_dir())
     # ensure_svg_server() is the verifier (it just ran install_svg_helper.sh
     # --verify-only, or the operator set MODCHIP_SVG_SKIP_VERIFY); do not make
     # the script re-hash 3.9 GiB a second time per start.
     env["MODCHIP_SVG_SKIP_VERIFY"] = "1"
+    _rotate_log()
     with open(log_path(), "ab") as logf:
         proc = subprocess.Popen(
             ["bash", start_script()],
@@ -580,9 +741,120 @@ def _wait_ready(p: int, wait_s: float) -> str:
         % (wait_s, last_state, log_path()), EXIT_REFUSE)
 
 
+def _start_lock(timeout: float) -> int:
+    """MAJOR 4: take run/svg_server.start.lock and return its fd (caller
+    unlocks + closes).
+
+    WHY A DIFFERENT LOCK FILE AND NOT THE REQUEST LOCK: raster_to_svg() calls
+    ensure_svg_server() while it ALREADY holds run/svg_server.lock, and Linux
+    flock() ownership is per open-file-description, not per process — re-locking
+    the same file through a second fd from the same process blocks forever
+    (with LOCK_NB it would make our OWN request look "locked" and fail it).
+    A dedicated start lock therefore costs nothing (nobody ever takes the two
+    locks in the opposite order: the launcher never needs the request lock and
+    the reaper never takes the start lock), and it still serialises the two
+    things that must not interleave: the 10-20 s artefact hash and the launch.
+    """
+    os.makedirs(pid_dir(), exist_ok=True)
+    fd = os.open(start_lock_file(), os.O_RDWR | os.O_CREAT, 0o644)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise HelperError(
+                    "another svg helper start is in progress (%s held for "
+                    "%.0f s: sha verification of 3.9 GB + model load) — retry "
+                    "shortly" % (start_lock_file(), timeout), EXIT_REFUSE)
+            time.sleep(0.25)
+
+
+def _server_rss_gib() -> Optional[float]:
+    """Resident size of the recorded svg server, or None when unknown."""
+    pid = read_pid(pid_file())
+    if pid is None:
+        return None
+    try:
+        with open("/proc/%d/statm" % pid, "r", encoding="utf-8") as f:
+            resident_pages = int(f.read().split()[1])
+        page = os.sysconf("SC_PAGE_SIZE")  # 4096 on every target platform
+    except (OSError, ValueError, IndexError):  # pragma: no cover - non-Linux
+        return None
+    if page <= 0:  # pragma: no cover
+        return None
+    return resident_pages * float(page) / float(1024 ** 3)
+
+
+def request_ram_gate() -> None:
+    """MAJOR 5: re-check free RAM BEFORE the first POST, not only at start.
+
+    The launch-time gate (MIN_FREE_GIB) covers the model + KV; the 2048-px
+    mtmd compute buffer (REQUEST_GRAPH_GIB_DEFAULT, 18868 MiB measured) is
+    only touched by the FIRST IMAGE REQUEST.  `svg start` at 26 GiB free,
+    then `modchip start` (chat, tens of GiB), then `svg run x.png` used to be
+    the plan's unguarded "OOM kill of the helper mid-trace" row.
+    """
+    floor = min_request_free_gib()
+    if floor <= 0.0:
+        return  # explicitly disabled via MODCHIP_SVG_MIN_FREE_GIB_REQUEST=0
+    rss = _server_rss_gib()
+    if rss is not None and rss >= REQUEST_GRAPH_GIB_DEFAULT:
+        # The graph is ALREADY resident — measured RSS ~4.9 GiB right after
+        # load vs 22.5 GiB warm+busy (step 8; re-measured this session), so an
+        # RSS at or above the 18868 MiB buffer can only mean an earlier request
+        # in this session already mapped it.  THIS request cannot allocate it
+        # a second time, and refusing would be a lie.  The comparison is
+        # deliberately against the MEASURED graph size, not against the
+        # overridable floor: raising MODCHIP_SVG_MIN_FREE_GIB_REQUEST must not
+        # turn a warm server into a "graph not allocated yet" false alarm.
+        return
+    free = mem_available_gib()
+    if free < floor:
+        raise HelperError(
+            "RAM gate (request time): MemAvailable %.2f GiB < required %.2f "
+            "GiB (MODCHIP_SVG_MIN_FREE_GIB_REQUEST). The first image request "
+            "would allocate the 2048-px mtmd compute buffer: 18868 MiB "
+            "(%.2f GiB) measured at the 2048 view, step-4 notes item 4.\n%s"
+            % (free, floor, REQUEST_GRAPH_GIB_DEFAULT, HELP_RECLAIM),
+            EXIT_REFUSE)
+
+
+def _adopt_port_up_server() -> str:
+    """NIT B: the ABSENT-but-port-up adoption, with provenance. Identity is
+    not enough — an UNPATCHED binary started with our alias would otherwise
+    be adopted and silently run the 1024 overview, defeating the plan's
+    central guard. If OUR workspace log is readable it belongs to whoever
+    wrote it: assert 2048/tiles=0 or REFUSE (75). Only when no log is
+    readable (a server started from another workspace) do we adopt anyway —
+    with a warning that provenance could not be verified."""
+    assert_server_identity(port())      # raises 75 naming the conflicting id
+    log = log_path()
+    try:
+        with open(log, "rb"):
+            pass
+    except OSError:
+        sys.stderr.write(
+            "[!] WARNING: adopting the server already on port %d WITHOUT "
+            "provenance verification: %s is not readable (started from "
+            "another workspace?) — if it is not the 2048/tiles=0 patched "
+            "path, results are silently degraded\n" % (port(), log))
+        return "READY"
+    assert_provenance(log)              # raises 75 unless 2048 / tiles=0
+    return "READY"
+
+
 def ensure_svg_server(autostart: bool = True, wait_s: float = 120.0) -> str:
     """§3.2: bring the helper to READY or REFUSE loudly (never attach to an
-    unverified server, never start under the RAM floor)."""
+    unverified server, never start under the RAM floor).
+
+    MAJOR 4: the ABSENT -> launch section runs under run/svg_server.start.lock
+    and re-reads the state after taking it, so two overlapping `svg start`
+    calls (or a start racing a run) cannot both spawn a server, cannot both
+    write the pid file, and cannot leave an unstoppably-orphaned ~23 GiB server
+    behind."""
     state = svg_server_status()
     if state == "BUSY":
         return "BUSY"
@@ -596,25 +868,46 @@ def ensure_svg_server(autostart: bool = True, wait_s: float = 120.0) -> str:
     if state == "STARTING":
         return _wait_ready(port(), wait_s)
     # ABSENT — someone else may merely hold the PORT (another workspace, an
-    # install.sh chat server on 8790): identity-check BEFORE touching anything.
+    # install.sh chat server on 8790): identity-check AND provenance-check
+    # BEFORE touching anything (NIT B).
     if is_port_up(port()):
-        assert_server_identity(port())  # raises 75 naming the conflicting id
-        return "READY"
+        return _adopt_port_up_server()  # never launch a second server
     if not autostart:
         raise HelperError("svg server is ABSENT and autostart is disabled", EXIT_REFUSE)
-    _check_binary()
-    _verify_artefacts()
-    free = mem_available_gib()
-    floor = min_free_gib()
-    if free < floor:
-        raise HelperError(
-            "RAM gate: MemAvailable %.2f GiB < required %.2f GiB "
-            "(MODCHIP_SVG_MIN_FREE_GIB, measured helper footprint + margin).\n%s"
-            % (free, floor, HELP_RECLAIM), EXIT_REFUSE)
-    _launch_server()
-    state = _wait_ready(port(), wait_s)
-    _spawn_reaper()
-    return state
+    fd = _start_lock(wait_s)
+    try:
+        # Re-check under the lock: whoever held it before us may just have
+        # launched the server while we queued.
+        state = svg_server_status()
+        if state == "BUSY" or state == "READY":
+            return state
+        if state == "STARTING":
+            return _wait_ready(port(), wait_s)
+        if state == "DEAD":
+            raise HelperError(
+                "svg server is up but FAILED identity/provenance (state DEAD) — "
+                "see %s; ./modchip svg stop, fix weights, retry" % log_path(),
+                EXIT_REFUSE)
+        if is_port_up(port()):
+            return _adopt_port_up_server()   # identity + provenance (NIT B)
+        _check_binary()
+        _verify_artefacts()
+        free = mem_available_gib()
+        floor = min_free_gib()
+        if free < floor:
+            raise HelperError(
+                "RAM gate: MemAvailable %.2f GiB < required %.2f GiB "
+                "(MODCHIP_SVG_MIN_FREE_GIB, measured helper footprint + margin).\n%s"
+                % (free, floor, HELP_RECLAIM), EXIT_REFUSE)
+        _launch_server()
+        state = _wait_ready(port(), wait_s)
+        _spawn_reaper()
+        return state
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _kill_server(pid: int, grace_s: float = 10.0) -> None:
@@ -641,35 +934,52 @@ def _kill_server(pid: int, grace_s: float = 10.0) -> None:
 def stop_svg_server(force: bool = False) -> int:
     """Stop server+reaper via their OWN pid files (modchip's pkill regex must
     never be what stops the helper — plan M1(e)).  Refuses while a request
-    holds the single-flight lock unless force."""
-    if lock_held() and not force:
-        sys.stderr.write(
-            "[!] svg server is BUSY (run/svg_server.lock held — an agent is "
-            "mid-trace). Re-run with --force to kill it anyway.\n")
+    holds the single-flight lock unless force.
+
+    MINOR 4: the lock is TAKEN before anything is signalled — the idle
+    reaper's sequence — instead of being tested and then dropped.  Testing
+    lock_held() and killing afterwards left a window in which a request that
+    started in between was cut off mid-trace."""
+    os.makedirs(pid_dir(), exist_ok=True)
+    try:
+        fd = os.open(lock_file(), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:  # pragma: no cover - unwritable run dir
+        sys.stderr.write("[!] cannot open %s (%s)\n" % (lock_file(), exc))
         return 1
-    for pf in (reaper_pid_file(), pid_file()):
-        pid = read_pid(pf)
-        if pid is not None and is_pid_alive(pid):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-    pid = read_pid(pid_file())
-    if pid is not None:
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and is_pid_alive(pid):
-            time.sleep(0.2)
-        if is_pid_alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-    for pf in (pid_file(), reaper_pid_file()):
+    held = False
+    if not force:
         try:
-            os.unlink(pf)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
         except OSError:
-            pass
-    return 0
+            os.close(fd)
+            sys.stderr.write(
+                "[!] svg server is BUSY (run/svg_server.lock held — an agent is "
+                "mid-trace). Re-run with --force to kill it anyway.\n")
+            return 1
+    try:
+        # the reaper first: it must not resurrect (or re-stamp) what we stop
+        rpid = read_pid(reaper_pid_file())
+        if rpid is not None and is_pid_alive(rpid):
+            try:
+                os.kill(rpid, signal.SIGTERM)
+            except OSError:
+                pass
+        pid = read_pid(pid_file())
+        if pid is not None and is_pid_alive(pid):
+            _kill_server_locked(pid)      # TERM, grace, KILL, unlink pid file
+        for pf in (pid_file(), reaper_pid_file(), reaper_pid_file() + ".live"):
+            try:
+                os.unlink(pf)
+            except OSError:
+                pass
+        return 0
+    finally:
+        try:
+            if held:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _reaper_loop(idle: float) -> int:
@@ -772,9 +1082,48 @@ def _prepare_raster(path: str, *, work_dir: str) -> str:
     os.makedirs(work_dir, exist_ok=True)
     stem = os.path.splitext(os.path.basename(path))[0]
     stem = re.sub(r"[^A-Za-z0-9._-]", "-", stem)[:80] or "image"
-    out = os.path.join(work_dir, "%s-2048.png" % stem)
+    # BLOCKER 1: the stem is NOT an identity — two callers in two directories
+    # (or two corpus revisions) share it, and the second _prepare_raster()
+    # used to overwrite the first one's file, so caller A sent B's raster.
+    # The sha8 of (abspath, size, mtime_ns) makes the name unique per source
+    # file version; the stem stays only so a human can tell the leftovers
+    # apart (and there are none: unlink_prepared() runs in the caller).
+    out = os.path.join(work_dir, "%s-2048-%s.png" % (stem, prepared_tag(path)))
     canvas.save(out, format="PNG")
     return out
+
+
+def prepared_tag(path: str) -> str:
+    """sha8 of (abspath, size, mtime_ns) — BLOCKER 1.
+
+    Unique per (abspath, size, mtime) as required: two DIFFERENT files with the
+    same basename never collide, and the same file re-prepared while its size
+    and mtime are unchanged maps to the same name (a hit, not a hazard — the
+    prepare itself runs under the request lock).
+    """
+    try:
+        st = os.stat(path)
+        key = "%s\x00%d\x00%d" % (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = "path\x00%s" % os.path.abspath(path)
+    return hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+
+
+def unlink_prepared(prepared: str, source: str = "") -> None:
+    """MAJOR 1: run/prepared/ is inside WORKSPACE_DIR, which defaults to a
+    volume with a few GB free; a 2048^2 photographic PNG is ~11 MB (measured:
+    photo_2048-2048.png = 10807167 B on this host), so ~450 traces used to
+    fill a 24 G volume.  Every prepared raster is therefore deleted by the
+    caller that made it, in a finally.  The CALLER'S OWN file is never
+    touched, even when a caller passes the source path straight through."""
+    if not prepared:
+        return
+    try:
+        if source and os.path.abspath(prepared) == os.path.abspath(source):
+            return
+        os.unlink(prepared)
+    except OSError:
+        pass  # best effort: never mask the generation result
 
 
 # ------------------------------------------------------------ generation ---
@@ -956,9 +1305,14 @@ def _resume(svg_sofar: str, prepared_png: str, *, deadline: float,
 def _check_prefix_tokens(usage: Dict[str, int], warnings: List[str]) -> None:
     """Runtime guard for the F12/F14 class of failures: the measured prefix is
     BOS + IMAGE_TOKENS + ~3 (' SVG:' = 3 tokens; a phantom 640-px tile would
-    add ~110 -> prompt_tokens ~1171, step-4 notes item 1)."""
+    add ~110 -> prompt_tokens ~1171, step-4 notes item 1).
+
+    MINOR 3: a MISSING usage block used to return silently, so a server (or a
+    proxy) that stops reporting prompt_tokens would turn this guard into a
+    no-op and still report ok:true.  Say so in the envelope instead."""
     pt = usage.get("prompt_tokens")
     if pt is None:
+        warnings.append("no_prompt_tokens_reported")
         return
     if pt < IMAGE_TOKENS:
         warnings.append("image_not_consumed:prompt_tokens=%d<%d" % (pt, IMAGE_TOKENS))
@@ -1012,12 +1366,14 @@ def raster_to_svg(image_path: str, out_path: str = "", *, mode: str = "icon",
         result.wall_ms = int((time.monotonic() - t0) * 1000)
         return result
 
-    work_dir = os.path.join(pid_dir(), "prepared")
-    prepared = _prepare_raster(image_path, work_dir=work_dir)
+    work_dir = prepared_dir()
 
     # single-flight (plan §8 'two agents stack a 30K-token request'): the lock
     # covers the WHOLE call; a waiter gives up at the deadline
     # (MODCHIP_SVG_TIMEOUT_S / --timeout) with ok:false, warnings:["locked"].
+    # BLOCKER 1: vendor preprocessing happens INSIDE it, so two callers can
+    # never see each other's raster (A used to send B's image and write the
+    # result to A's out_path).
     os.makedirs(pid_dir(), exist_ok=True)
     lock_fd = os.open(lock_file(), os.O_RDWR | os.O_CREAT, 0o644)
     got = False
@@ -1033,14 +1389,25 @@ def raster_to_svg(image_path: str, out_path: str = "", *, mode: str = "icon",
         result.warnings = ["locked"]
         result.wall_ms = int((time.monotonic() - t0) * 1000)
         return result
+    # MINOR 5: register the fd so lock_held(ignore_self=True) can tell our
+    # own request from somebody else's (svg_server_status/ensure_svg_server).
+    _HELD_LOCKS[lock_fd] = lock_file()
     _touch(activity_file())
 
     collected: List[str] = []          # every delta streamed so far (kept on abort)
     resume_used = False
     gen_tokens = 0
     aborted = ""
+    prepared = ""
     try:
+        # BLOCKER 1: prepared INSIDE the lock (see the note above the loop);
+        # an exception here must not leave the request lock held, which is why
+        # this is the first statement of the guarded block.
+        prepared = _prepare_raster(image_path, work_dir=work_dir)
         ensure_svg_server()
+        # MAJOR 5: the 2048-px vision graph is allocated by THIS request, not
+        # by `svg start` — check the RAM before the first POST.
+        request_ram_gate()
         try:
             text, gen_tokens, usage = _post_image(
                 TEXT_AFTER_IMAGE, prepared, max_tokens=max_tokens,
@@ -1071,7 +1438,11 @@ def raster_to_svg(image_path: str, out_path: str = "", *, mode: str = "icon",
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
+            _HELD_LOCKS.pop(lock_fd, None)
         _touch(activity_file())
+        # MAJOR 1: the padded 2048^2 raster (~11 MB for a photo) exists only
+        # for the duration of this request — never in the workspace after it.
+        unlink_prepared(prepared, image_path)
 
     # ---- persist atomically: ${WORKSPACE_DIR}/svg/<slug>-<sha8>.svg --------
     if final_text.strip():
@@ -1113,6 +1484,85 @@ def _print_json(obj: dict, as_json: bool) -> None:
         sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
 
 
+def _envelope_json(env: Dict[str, Any], limit: int = ENVELOPE_MAX_BYTES) -> str:
+    """MINOR 7: serialise the `run --json` envelope so that it CANNOT exceed
+    the documented 1.6 KB (1638 B) — measured in UTF-8 BYTES, not characters.
+
+    The old code dropped the digest and re-dumped WITHOUT re-testing, so a long
+    --out path (or a pile of validation warnings) still printed an envelope
+    the docs promise cannot exist.  Every degradation step is therefore
+    RE-TESTED, and each one is honest: what got dropped is named in
+    `warnings`.  Order: digest body -> absolute path (basename is enough: the
+    caller has it) -> warning list head -> fixed minimal shape (whose size is
+    bounded by construction: 64-hex sha, <=64-char path tail, fixed strings).
+    """
+    env = dict(env)  # shallow: every step below REPLACES a value wholesale
+
+    def dump() -> bytes:
+        return json.dumps(env, separators=(",", ":")).encode("utf-8")
+
+    data = dump()
+    if len(data) <= limit:
+        return data.decode("utf-8")
+
+    def shrink(mutate) -> bool:
+        """Apply one degradation step, RE-TEST, and keep it only if it made
+        the envelope smaller — a step that does not help must not cost the
+        caller information for nothing (e.g. dropping a small digest because
+        the PATH is what blew the budget)."""
+        nonlocal data
+        backup = dict(env)
+        mutate(env)
+        cand = dump()
+        if len(cand) < len(data):
+            data = cand
+            return len(data) <= limit
+        env.clear()
+        env.update(backup)
+        return False
+
+    def _drop_digest(e):
+        e["digest"] = {"note": "digest_truncated_for_envelope"}
+
+    def _shorten_path(e):
+        e["path"] = os.path.basename(str(e.get("path") or ""))
+        cur = e.get("warnings")
+        e["warnings"] = (list(cur) if isinstance(cur, list) else []) + [
+            "envelope_path_shortened"]
+
+    def _fewer_warnings(e):
+        e.pop("digest", None)
+        w = e.get("warnings")
+        if isinstance(w, list) and len(w) > 4:
+            e["warnings"] = w[:3] + ["warnings_truncated:%d" % (len(w) - 3)]
+
+    # the fat fields first: 1) the digest body, 2) the absolute path (the
+    # basename is enough — the caller passed the path in), 3) the warning
+    # list, 4) a fixed minimal shape whose size is bounded by construction
+    # (64-hex sha, <=64-char path tail, fixed strings, small ints).
+    for step in (_drop_digest, _shorten_path, _fewer_warnings):
+        if shrink(step):
+            return data.decode("utf-8")
+    env = {"ok": bool(env.get("ok")),
+           "path": str(env.get("path") or "")[-64:],
+           "bytes": int(env.get("bytes") or 0),
+           "sha256": str(env.get("sha256") or ""),
+           "valid": bool(env.get("valid")),
+           "warnings": ["envelope_minimal", "envelope_path_shortened"],
+           "gen_tokens": int(env.get("gen_tokens") or 0),
+           "wall_ms": int(env.get("wall_ms") or 0),
+           "resume_used": bool(env.get("resume_used")),
+           "mode": str(env.get("mode") or "")}
+    data = dump()
+    if len(data) <= limit:
+        return data.decode("utf-8")
+    # 5) an int so large it cannot fit (gen_tokens from a lying server?) or a
+    # hostile field: keep the booleans, which are provably tiny.
+    return json.dumps({"ok": bool(env["ok"]), "valid": bool(env["valid"]),
+                       "sha256": env["sha256"][:64],
+                       "warnings": ["envelope_minimal"]}, separators=(",", ":"))
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     try:
         res = raster_to_svg(
@@ -1135,12 +1585,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         except OSError:
             pass
     if args.json:
-        blob = json.dumps(env, separators=(",", ":"))
-        if args.inline != "svg" and len(blob.encode("utf-8")) > 1638:
-            # keep the promise: the digest envelope is <=1.6 KB
-            env["digest"] = {"note": "digest_truncated_for_envelope"}
-            blob = json.dumps(env, separators=(",", ":"))
-        print(blob)
+        if args.inline == "svg":
+            # human debugging: the body rides along and no cap is claimed
+            print(json.dumps(env, separators=(",", ":")))
+        else:
+            # keep the promise: the digest envelope is <=1.6 KB (MINOR 7)
+            print(_envelope_json(env))
     else:
         print("ok=%s valid=%s path=%s bytes=%d gen_tokens=%d wall_ms=%d resume=%s"
               % (res.ok, res.valid, res.path, res.bytes, res.gen_tokens,

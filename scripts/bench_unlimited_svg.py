@@ -118,7 +118,6 @@ Environment (all optional; NO path is hard-coded in this file):
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -824,16 +823,28 @@ def _generate_degraded(arm: Arm, image_path: str, out_path: str, *,
     t0 = time.monotonic()
     deadline = t0 + float(timeout_s)
     warnings: List[str] = []
-    work_dir = os.path.join(svg_helper.pid_dir(), "prepared")
-    prepared = svg_helper._prepare_raster(image_path, work_dir=work_dir)
-    os.makedirs(svg_helper.pid_dir(), exist_ok=True)
-    lock_fd = os.open(svg_helper.lock_file(), os.O_RDWR | os.O_CREAT, 0o644)
+    work_dir = svg_helper.prepared_dir()
+    prepared = ""
+    # NIT A: the previously-here lock_fd open/LOCK_UN was DEAD CODE — the fd
+    # was never flock()ed, so the "unlock" serialised nothing (and each arm
+    # has its own WORKSPACE_DIR, hence its own run/svg_server.lock anyway).
+    # Removed rather than made real: the bench runs its arms and images in a
+    # strictly sequential single-threaded loop (main -> run_arm per arm, one
+    # server up at a time), so no cross-process serialisation is needed here;
+    # svg_helper's single-flight lock protects the SHIPPING path, which goes
+    # through raster_to_svg proper, not this degraded-arm code path.
     collected: List[str] = []
     aborted = ""
     resume_used = False
     gen_tokens = 0
     text = ""
     try:
+        # MAJOR 1 + BLOCKER 1 (the contract svg_helper.raster_to_svg follows):
+        # prepare under a name that is unique per source version, and delete it
+        # afterwards — run/prepared/ is not a scratch volume.  The unique name
+        # and the cleanup hold regardless of any lock, and the 2048 arms go
+        # through raster_to_svg proper.
+        prepared = svg_helper._prepare_raster(image_path, work_dir=work_dir)
         try:
             text, gen_tokens, usage = svg_helper._post_image(
                 svg_helper.TEXT_AFTER_IMAGE, prepared, max_tokens=max_tokens,
@@ -859,10 +870,7 @@ def _generate_degraded(arm: Arm, image_path: str, out_path: str, *,
         final_text, rep, extra = svg_helper._finalize_text(text, True)
         warnings.extend(extra)
     finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+        svg_helper.unlink_prepared(prepared, image_path)
     if not final_text.strip():
         return Gen(gen_tokens=gen_tokens, wall_s=time.monotonic() - t0,
                    warnings=warnings, ok=False)

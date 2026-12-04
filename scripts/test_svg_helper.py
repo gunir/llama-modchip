@@ -756,5 +756,508 @@ class SvgTraceMessageTest(unittest.TestCase):
             ast.parse(f.read(), filename=src, feature_version=(3, 11))
 
 
+# ============================================================ review fixes ===
+# Tests for the reviewed defect list on this branch: BLOCKER 1 (prepared-name
+# collision), BLOCKER 2 / MAJOR 2 (provenance window + bounded log read),
+# MAJOR 1 (prepared rasters are deleted), MAJOR 5 (request-time RAM gate),
+# MINOR 3 (silent usage), MINOR 5 (lock_held ignore_self), MINOR 7 (envelope
+# cap re-tested after every degradation step).
+
+def _log_1024_block() -> str:
+    """A degraded (unpatched / SVG_MMPROJ= experiment) session's hparams block:
+    image_size 1024 AND the preproc_tiles line, which mtmd-model.cpp:1410-1413
+    prints only when max_tiles > 0."""
+    return ("0.00.100.000 I load_hparams: image_size:         1024\n"
+            "0.00.100.100 I load_hparams: preproc_tiles:      2 - 9\n")
+
+
+def _log_2048_block() -> str:
+    """The shipped path: image_size 2048 and NO preproc_tiles line (tiles 0 is
+    proven by that absence)."""
+    return ("0.00.200.000 I load_hparams: image_size:         2048\n"
+            "0.00.200.100 I get_dummy_batch: warmup with image size = 2048 x 2048\n")
+
+
+class ProvenanceWindowTest(unittest.TestCase):
+    """BLOCKER 2: `preproc_tiles:` is only believed AFTER the last
+    `image_size:` line, i.e. within the session that is running now."""
+
+    def _log(self, text: str) -> str:
+        with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False,
+                                         encoding="utf-8") as f:
+            f.write(text)
+            return f.name
+
+    def test_old_tiles_line_does_not_refuse_a_2048_session(self):
+        # the exact reproduction from the review: a 1024/tiled session in the
+        # SAME appended log, then a clean 2048 session.
+        log = self._log(_log_1024_block() + _log_2048_block())
+        try:
+            prov = sh.read_provenance(log)
+            self.assertEqual(prov["image_size"], 2048)
+            self.assertEqual(prov["tiles"], 0)
+            self.assertFalse(prov["tiles_line_seen"])
+            self.assertEqual(sh.assert_provenance(log)["tiles"], 0)  # must NOT raise
+        finally:
+            os.unlink(log)
+
+    def test_tiles_line_after_the_last_image_size_is_believed(self):
+        # the guard must stay armed for the CURRENT session: image_size then
+        # preproc_tiles come from one contiguous hparams block, in that order.
+        log = self._log(_log_2048_block() + _log_1024_block())
+        try:
+            prov = sh.read_provenance(log)
+            self.assertEqual(prov["image_size"], 1024)
+            self.assertEqual(prov["tiles"], 9)
+            with self.assertRaises(sh.HelperError) as cm:
+                sh.assert_provenance(log)
+            self.assertEqual(cm.exception.exit_code, 75)
+        finally:
+            os.unlink(log)
+
+    def test_tiles_on_the_image_size_line_window(self):
+        # a tiles line BEFORE the last image_size line is history, even when a
+        # later session prints nothing else (2048 last -> tiles 0).
+        log = self._log(_log_1024_block() + "noise\n" + _log_2048_block() + "noise\n")
+        try:
+            self.assertEqual(sh.read_provenance(log)["tiles"], 0)
+        finally:
+            os.unlink(log)
+
+    def test_bounded_read_falls_back_to_the_head(self):
+        # MAJOR 2: the parse reads a bounded window, not the file.  A session
+        # whose log outgrew the window keeps its hparams block at the HEAD
+        # (the log was rotated at launch), and must still read 2048/tiles 0.
+        big = "0.00.300.000 D decode: ....................................\n" * 40000
+        self.assertGreater(len(big), 2 * sh.LOG_TAIL_BYTES_DEFAULT)
+        log = self._log(_log_2048_block() + big)
+        try:
+            prov = sh.read_provenance(log)
+            self.assertEqual(prov["image_size"], 2048)
+            self.assertEqual(prov["tiles"], 0)
+            sh.assert_provenance(log)
+        finally:
+            os.unlink(log)
+
+    def test_tail_window_wins_over_a_stale_head(self):
+        # and the newest session still wins: 1024/tiled AFTER a 2048 block and
+        # after the noise must refuse (the head is never preferred when the
+        # tail answers).
+        big = "0.00.300.000 D decode: ....................................\n" * 40000
+        log = self._log(_log_2048_block() + big + _log_1024_block())
+        try:
+            prov = sh.read_provenance(log)
+            self.assertEqual(prov["image_size"], 1024)
+            self.assertEqual(prov["tiles"], 9)
+            with self.assertRaises(sh.HelperError):
+                sh.assert_provenance(log)
+        finally:
+            os.unlink(log)
+
+    def test_missing_log_is_not_an_error(self):
+        prov = sh.read_provenance(os.path.join(tempfile.gettempdir(), "no-such-svg.log"))
+        self.assertEqual(prov, {"image_size": None, "tiles": 0, "tiles_line_seen": False})
+
+
+class LogRotationTest(unittest.TestCase):
+    """BLOCKER 2 / MAJOR 2: a fresh launch bounds the log (single generation)."""
+
+    def test_launch_rotates_the_old_log_to_1(self):
+        with tempfile.TemporaryDirectory() as ws, \
+                mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True):
+            os.makedirs(os.path.join(ws, "logs"))
+            log = sh.log_path()
+            with open(log, "w", encoding="utf-8") as f:
+                f.write(_log_1024_block())
+            sh._rotate_log()
+            self.assertFalse(os.path.exists(log))          # fresh for the new session
+            with open(log + ".1", encoding="utf-8") as f:
+                self.assertIn("preproc_tiles", f.read())   # one generation kept
+            # a second rotation replaces .1 (never .2, .3, ...)
+            with open(log, "w", encoding="utf-8") as f:
+                f.write("session two noise\n")
+            sh._rotate_log()
+            with open(log + ".1", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "session two noise\n")
+            self.assertEqual(sorted(os.listdir(os.path.join(ws, "logs"))),
+                             ["svg_server.log.1"])
+
+    def test_missing_log_rotates_to_nothing(self):
+        with tempfile.TemporaryDirectory() as ws, \
+                mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True):
+            sh._rotate_log()   # must not raise
+            self.assertFalse(os.path.exists(sh.log_path() + ".1"))
+
+
+class PreparedNameTest(unittest.TestCase):
+    """BLOCKER 1: the prepared raster is named per (abspath, size, mtime)."""
+
+    def _touch_png(self, dirpath: str, name: str, payload: bytes) -> str:
+        os.makedirs(dirpath, exist_ok=True)
+        p = os.path.join(dirpath, name)
+        with open(p, "wb") as f:
+            f.write(payload)
+        return p
+
+    def test_tag_is_unique_per_abspath_size_mtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = self._touch_png(os.path.join(td, "a"), "logo.png", b"one")
+            b = self._touch_png(os.path.join(td, "b"), "logo.png", b"two")
+            self.assertEqual(os.path.basename(a), os.path.basename(b))
+            self.assertNotEqual(sh.prepared_tag(a), sh.prepared_tag(b))
+            # same file, unchanged -> same tag (and the same file, resized ->
+            # a different tag)
+            self.assertEqual(sh.prepared_tag(a), sh.prepared_tag(a))
+            with open(a, "wb") as f:
+                f.write(b"one-two-three")
+            self.assertNotEqual(sh.prepared_tag(a), sh.prepared_tag(b))
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_two_same_basename_files_get_different_paths(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            prep = os.path.join(td, "prep")
+            paths = []
+            for i, sub in enumerate(("a", "b")):
+                src = self._touch_png(os.path.join(td, sub), "logo.png", b"x" * (i + 1))
+                im = Image.new("RGB", (64, 64), (i * 40, 0, 0))
+                im.save(src)
+                paths.append(sh._prepare_raster(src, work_dir=prep))
+            self.assertNotEqual(paths[0], paths[1])
+            self.assertTrue(all(os.path.isfile(p) for p in paths))
+            # the reviewer's assertion, in one line:
+            self.assertNotEqual(os.path.abspath(paths[0]), os.path.abspath(paths[1]))
+
+    def test_prepare_runs_under_the_request_lock(self):
+        # BLOCKER 1's second half: the prepare itself must be serialised, not
+        # just uniquely named (a name collision is also a write race).
+        seen = {}
+        real_held = sh.lock_held
+
+        def spy_prepare(path, *, work_dir):
+            seen["lock_held"] = real_held()
+            seen["exists"] = os.path.isfile(path)
+            return path
+
+        with tempfile.TemporaryDirectory() as ws, \
+                mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True):
+            img = _touch_file(os.path.join(ws, "in.png"), "x")
+            with mock.patch.object(sh, "_prepare_raster", side_effect=spy_prepare), \
+                    mock.patch.object(sh, "ensure_svg_server", return_value="READY"), \
+                    mock.patch.object(sh, "request_ram_gate"), \
+                    mock.patch.object(sh, "_post_image",
+                                      return_value=("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>", 1, {})):
+                res = sh.raster_to_svg(img)
+        self.assertTrue(seen.get("lock_held"), "prepared outside the single-flight lock")
+        self.assertTrue(seen.get("exists"))
+        self.assertTrue(res.ok)
+
+    def test_prepared_raster_is_deleted(self):
+        # MAJOR 1: run/prepared/ must not accumulate 11 MB rasters.
+        with tempfile.TemporaryDirectory() as ws, \
+                mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True):
+            img = _touch_file(os.path.join(ws, "in.png"), "x")
+            made = os.path.join(sh.prepared_dir(), "in-2048-deadbeef.png")
+
+            def fake_prepare(path, *, work_dir):
+                os.makedirs(work_dir, exist_ok=True)
+                with open(made, "wb") as f:
+                    f.write(b"png")
+                return made
+
+            with mock.patch.object(sh, "_prepare_raster", side_effect=fake_prepare), \
+                    mock.patch.object(sh, "ensure_svg_server", return_value="READY"), \
+                    mock.patch.object(sh, "request_ram_gate"), \
+                    mock.patch.object(sh, "_post_image",
+                                      return_value=("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>", 1, {})):
+                res = sh.raster_to_svg(img)
+            self.assertTrue(res.ok)
+            self.assertFalse(os.path.exists(made), "prepared raster left behind")
+            self.assertTrue(os.path.isfile(img), "the CALLER'S file must survive")
+            self.assertEqual(os.listdir(sh.prepared_dir()), [])
+
+    def test_prepared_raster_is_deleted_when_the_stream_fails(self):
+        # the unlink lives in a finally: an aborted trace must not leak it
+        with tempfile.TemporaryDirectory() as ws, \
+                mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True):
+            img = _touch_file(os.path.join(ws, "in.png"), "x")
+            made = os.path.join(sh.prepared_dir(), "in-2048-cafebabes.png")
+
+            def fake_prepare(path, *, work_dir):
+                os.makedirs(work_dir, exist_ok=True)
+                with open(made, "wb") as f:
+                    f.write(b"png")
+                return made
+
+            with mock.patch.object(sh, "_prepare_raster", side_effect=fake_prepare), \
+                    mock.patch.object(sh, "ensure_svg_server", return_value="READY"), \
+                    mock.patch.object(sh, "request_ram_gate"), \
+                    mock.patch.object(sh, "_post_image", side_effect=sh.StreamAbort("x")):
+                res = sh.raster_to_svg(img)
+            self.assertFalse(os.path.exists(made))
+            self.assertFalse(res.ok)
+
+
+class RequestRamGateTest(unittest.TestCase):
+    """MAJOR 5: the RAM floor is re-checked before the FIRST POST, because the
+    2048-px mtmd compute buffer (18868 MiB measured) is touched there, not at
+    `svg start`."""
+
+    def _meminfo(self, memavail_kb: int):
+        content = ("MemTotal:       63334656 kB\n"
+                   "MemAvailable:   %d kB\n" % memavail_kb)
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if path == "/proc/meminfo":
+                return io.StringIO(content)
+            return real_open(path, *args, **kwargs)
+        return fake_open
+
+    def test_constant_names_the_measured_graph(self):
+        # 18868 MiB at the 2048 view (step-4 notes item 4) = 18.43 GiB
+        self.assertAlmostEqual(18868 / 1024.0, 18.4258, places=3)
+        self.assertGreaterEqual(sh.REQUEST_GRAPH_GIB_DEFAULT, 18868 / 1024.0)
+        self.assertLess(sh.REQUEST_GRAPH_GIB_DEFAULT, 20.0)
+        self.assertEqual(sh.min_request_free_gib(), sh.REQUEST_GRAPH_GIB_DEFAULT)
+        with mock.patch.dict(os.environ, {"MODCHIP_SVG_MIN_FREE_GIB_REQUEST": "7"}):
+            self.assertEqual(sh.min_request_free_gib(), 7.0)
+
+    def _run(self, ws, mem_gib, rss=None, env=None):
+        post = mock.Mock(return_value=("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+                                       1, {"prompt_tokens": 1061}))
+        img = _touch_file(os.path.join(ws, "in.png"), "x")
+        environ = {"WORKSPACE_DIR": ws}
+        environ.update(env or {})
+        patches = [
+            mock.patch.dict(os.environ, environ, clear=True),
+            mock.patch.object(sh, "_prepare_raster", return_value=img),
+            mock.patch.object(sh, "ensure_svg_server", return_value="READY"),
+            mock.patch.object(sh, "_post_image", post),
+            mock.patch.object(sh, "_server_rss_gib", return_value=rss),
+            mock.patch("builtins.open", side_effect=self._meminfo(int(mem_gib * 1024 * 1024))),
+        ]
+        for p in patches:
+            p.start()
+        try:
+            err = None
+            try:
+                sh.raster_to_svg(img)
+            except sh.HelperError as exc:
+                err = exc
+        finally:
+            for p in patches:
+                p.stop()
+        return err, post
+
+    def test_request_time_refusal_below_the_graph_size(self):
+        with tempfile.TemporaryDirectory() as ws:
+            err, post = self._run(ws, mem_gib=12.0, rss=4.9)
+            self.assertIsNotNone(err, "a 12 GiB-free box must refuse the request")
+            self.assertEqual(err.exit_code, 75)
+            self.assertIn("RAM gate", str(err))
+            self.assertIn("18868", str(err))      # what would be allocated
+            self.assertIn("Reclaim", str(err))    # the reclaim hint
+            post.assert_not_called()              # refused BEFORE the first POST
+            self.assertFalse(sh.lock_held(), "the single-flight lock was leaked")
+
+    def test_request_time_pass_above_the_floor(self):
+        with tempfile.TemporaryDirectory() as ws:
+            err, post = self._run(ws, mem_gib=30.0, rss=4.9)
+            self.assertIsNone(err)
+            post.assert_called_once()
+
+    def test_graph_already_resident_does_not_refuse(self):
+        # warm server: MemAvailable is low BECAUSE the graph is already up;
+        # refusing here would be a lie, so RSS decides.
+        with tempfile.TemporaryDirectory() as ws:
+            err, post = self._run(ws, mem_gib=12.0, rss=22.9)
+            self.assertIsNone(err)
+            post.assert_called_once()
+
+    def test_env_override_disables_the_request_gate(self):
+        with tempfile.TemporaryDirectory() as ws:
+            err, post = self._run(ws, mem_gib=1.0, rss=None,
+                                  env={"MODCHIP_SVG_MIN_FREE_GIB_REQUEST": "0"})
+            self.assertIsNone(err)
+            post.assert_called_once()
+
+    def test_residency_test_uses_the_graph_size_not_the_floor(self):
+        # warm server (RSS 22.5 GiB) + an operator who RAISES the floor: the
+        # graph is provably already mapped, so the request must go through.
+        # (Comparing RSS against the overridable floor would refuse here —
+        # exactly the false alarm this test guards.)
+        with tempfile.TemporaryDirectory() as ws:
+            err, post = self._run(ws, mem_gib=28.0, rss=22.5,
+                                  env={"MODCHIP_SVG_MIN_FREE_GIB_REQUEST": "60"})
+            self.assertIsNone(err)
+            post.assert_called_once()
+
+    def test_cold_server_still_refuses_against_a_raised_floor(self):
+        # cold server (RSS 4.9 GiB = model + KV only, step 8): the buffer is
+        # still unallocated, so the raised floor applies.
+        with tempfile.TemporaryDirectory() as ws:
+            err, post = self._run(ws, mem_gib=28.0, rss=4.9,
+                                  env={"MODCHIP_SVG_MIN_FREE_GIB_REQUEST": "60"})
+            self.assertIsNotNone(err)
+            self.assertEqual(err.exit_code, 75)
+            post.assert_not_called()
+
+
+class NoPromptTokensWarningTest(unittest.TestCase):
+    """MINOR 3: a server that stops reporting usage must not silence the guard."""
+
+    def test_missing_prompt_tokens_is_reported(self):
+        w: list = []
+        sh._check_prefix_tokens({}, w)
+        self.assertEqual(w, ["no_prompt_tokens_reported"])
+        w2: list = []
+        sh._check_prefix_tokens({"completion_tokens": 5}, w2)
+        self.assertEqual(w2, ["no_prompt_tokens_reported"])
+
+    def test_reported_prompt_tokens_behave_as_before(self):
+        w: list = []
+        sh._check_prefix_tokens({"prompt_tokens": 1061}, w)
+        self.assertEqual(w, [])
+        sh._check_prefix_tokens({"prompt_tokens": 1171}, w)   # phantom 640 tile
+        self.assertTrue(any(x.startswith("unexpected_prefix_tokens") for x in w), w)
+        w3: list = []
+        sh._check_prefix_tokens({"prompt_tokens": 100}, w3)   # image dropped
+        self.assertTrue(any(x.startswith("image_not_consumed") for x in w3), w3)
+
+    def test_envelope_carries_the_warning(self):
+        with tempfile.TemporaryDirectory() as ws:
+            img = _touch_file(os.path.join(ws, "in.png"), "x")
+            with mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True), \
+                    mock.patch.object(sh, "_prepare_raster", return_value=img), \
+                    mock.patch.object(sh, "ensure_svg_server", return_value="READY"), \
+                    mock.patch.object(sh, "request_ram_gate"), \
+                    mock.patch.object(sh, "_post_image",
+                                      return_value=("<svg xmlns='x'/></svg>", 1, {})):
+                res = sh.raster_to_svg(img)
+            self.assertIn("no_prompt_tokens_reported", res.warnings)
+
+
+class LockHeldIgnoreSelfTest(DeadPidMixin, unittest.TestCase):
+    """MINOR 5: status must not report BUSY for the lock its own caller holds."""
+
+    def test_ignore_self(self):
+        with tempfile.TemporaryDirectory() as ws, \
+                mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True):
+            os.makedirs(sh.pid_dir(), exist_ok=True)
+            fd = os.open(sh.lock_file(), os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                self.assertFalse(sh.lock_held())          # free
+                import fcntl as _fcntl
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                sh._HELD_LOCKS[fd] = sh.lock_file()
+                try:
+                    self.assertTrue(sh.lock_held())        # someone holds it: us
+                    self.assertFalse(sh.lock_held(ignore_self=True))
+                    # and the status of OUR server is READY, not BUSY
+                    pid = os.getpid()                      # a pid that is alive
+                    with open(sh.pid_file(), "w", encoding="utf-8") as f:
+                        f.write("%d\n" % pid)
+                    with mock.patch.object(sh, "is_port_up", return_value=True), \
+                            mock.patch.object(sh, "assert_server_identity",
+                                              return_value=sh.ALIAS), \
+                            mock.patch.object(sh, "read_provenance",
+                                              return_value={"image_size": 2048,
+                                                            "tiles": 0,
+                                                            "tiles_line_seen": False}):
+                        self.assertEqual(sh.svg_server_status(), "READY")
+                finally:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                    sh._HELD_LOCKS.pop(fd, None)
+            finally:
+                os.close(fd)
+            self.assertFalse(sh.lock_held())
+
+
+class EnvelopeCapTest(unittest.TestCase):
+    """MINOR 7: `run --json` cannot exceed the documented 1.6 KB."""
+
+    def _env(self, path="", digest=None, warnings=None):
+        return {"ok": True, "path": path, "bytes": 4210, "sha256": "ab" * 32,
+                "valid": True, "warnings": warnings or [], "gen_tokens": 393,
+                "wall_ms": 21100, "resume_used": False, "mode": "icon",
+                "digest": digest if digest is not None else {"valid": True}}
+
+    def test_small_envelope_untouched(self):
+        blob = sh._envelope_json(self._env("/tmp/ws/x.svg"))
+        self.assertLessEqual(len(blob.encode("utf-8")), sh.ENVELOPE_MAX_BYTES)
+        self.assertEqual(json.loads(blob)["digest"], {"valid": True})
+        self.assertEqual(json.loads(blob)["warnings"], [])
+
+    def test_long_path_shortens_the_path_not_the_promise(self):
+        # the digest is NOT the problem here: a long --out path must not break
+        # the documented cap, and the step that fixes it is the one that is
+        # taken (and named in warnings) — the digest survives untouched.
+        env = self._env("/tmp/" + "d" * 1700 + "/out.svg")
+        blob = sh._envelope_json(env)
+        self.assertLessEqual(len(blob.encode("utf-8")), sh.ENVELOPE_MAX_BYTES)
+        got = json.loads(blob)
+        self.assertEqual(got["path"], "out.svg")
+        self.assertIn("envelope_path_shortened", got["warnings"])
+        self.assertEqual(got["digest"], {"valid": True})
+
+    def test_a_step_that_does_not_help_is_not_applied(self):
+        # a slightly-over envelope with a SMALL digest: dropping the digest
+        # would make it bigger, so the code must not trade information for
+        # nothing — it shortens the path instead.
+        env = self._env("/tmp/" + "e" * 1600 + "/out.svg")
+        got = json.loads(sh._envelope_json(env))
+        self.assertEqual(got["digest"], {"valid": True})
+        self.assertEqual(got["path"], "out.svg")
+
+    def test_fat_digest_is_dropped_first(self):
+        env = self._env("/tmp/out.svg", digest={"text": "x" * 4000})
+        got = json.loads(sh._envelope_json(env))
+        self.assertEqual(got["digest"], {"note": "digest_truncated_for_envelope"})
+        self.assertEqual(got["path"], "/tmp/out.svg")     # untouched
+        self.assertEqual(got["warnings"], [])
+
+    def test_both_fat_is_re_tested_after_the_shrink(self):
+        # the reviewed bug: drop the digest, re-dump, and NEVER RE-TEST.  Here
+        # that alone is not enough (path + warnings are fat too).
+        env = self._env("/tmp/" + "p" * 1200 + "/out.svg", digest={"text": "x" * 4000},
+                        warnings=["w" * 200 for _ in range(6)])
+        blob = sh._envelope_json(env)
+        self.assertLessEqual(len(blob.encode("utf-8")), sh.ENVELOPE_MAX_BYTES)
+        self.assertTrue(json.loads(blob))                 # still valid JSON
+
+    def test_multibyte_path_counted_in_bytes(self):
+        env = self._env("/tmp/" + "\u00e9" * 900 + "/out.svg")
+        blob = sh._envelope_json(env)
+        self.assertLessEqual(len(blob.encode("utf-8")), sh.ENVELOPE_MAX_BYTES)
+        self.assertTrue(json.loads(blob)["ok"])
+
+    def test_pathological_envelope_still_bounded(self):
+        # every field hostile: the minimal shape must hold the line
+        env = self._env("/tmp/" + "q" * 5000 + "/out.svg", digest={"t": "x" * 5000},
+                        warnings=["w" * 500 for _ in range(50)])
+        env["mode"] = "m" * 200
+        blob = sh._envelope_json(env)
+        self.assertLessEqual(len(blob.encode("utf-8")), sh.ENVELOPE_MAX_BYTES)
+        self.assertIn("envelope_minimal", json.loads(blob)["warnings"])
+
+    def test_cli_run_json_is_capped(self):
+        # the promise the --help text makes, through the real CLI path
+        fat = sh.SvgResult(ok=True, path="/tmp/" + "z" * 2000 + "/out.svg", bytes=7,
+                           sha256="cd" * 32, valid=True, warnings=[], gen_tokens=1,
+                           wall_ms=1, resume_used=False, mode="icon",
+                           digest={"text": "y" * 4000})
+        out = io.StringIO()
+        with mock.patch.object(sh, "raster_to_svg", return_value=fat), \
+                contextlib.redirect_stdout(out):
+            rc = sh.main(["run", "in.png", "--json"])
+        self.assertEqual(rc, 0)
+        line = out.getvalue().strip()
+        self.assertLessEqual(len(line.encode("utf-8")), sh.ENVELOPE_MAX_BYTES)
+        got = json.loads(line)
+        self.assertEqual(got["path"], "out.svg")
+        self.assertIn("envelope_path_shortened", got["warnings"])
+
+
 if __name__ == "__main__":
     unittest.main()
