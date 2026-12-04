@@ -603,9 +603,18 @@ cmd_svg() {
     export WORKSPACE_DIR
     local sub="${1:-help}"
     [[ $# -gt 0 ]] && shift || true
-    # NOTE M1(g)/step 12: 'install' will also write ${MCP_SVG_CONFIG} for cmd_claude's --mcp-config wiring.
     case "$sub" in
-        install) exec bash "$installer" --channel local "$@" ;;
+        install)
+            # M1(g): a successful install also publishes ${MCP_SVG_CONFIG}, the
+            # file cmd_claude passes to `claude --mcp-config`.  Written at run
+            # time because it must carry THIS checkout's resolved REPO_ROOT —
+            # the committed script contains no host path, only this output does.
+            bash "$installer" --channel local "$@" || return $?
+            # a missing config writer must NOT redden the exit code of an
+            # install that actually succeeded (the warning above is the report)
+            write_mcp_svg_config \
+                || echo -e "${YELLOW}[!] agent MCP wiring not published; re-run ./modchip svg install after fixing the warning above${RESET}" >&2
+            ;;
         verify)  exec bash "$installer" --channel local --verify-only "$@" ;;
         start)   exec "$py" "$helper" start "$@" ;;
         stop)    exec "$py" "$helper" stop "$@" ;;
@@ -628,6 +637,47 @@ cmd_svg() {
             exit 1
             ;;
     esac
+}
+
+# M1(g) — the agent-side wiring for the raster→vector tracer.  Written at
+# install time under ${WORKSPACE_DIR}/run (runtime output, never committed);
+# REPO_ROOT is resolved at runtime from BASH_SOURCE, so this file — not the
+# committed script — is the only place a host path ever appears.  The command
+# is "python3" unless PYTHON points somewhere explicit (the helper needs
+# Pillow, which lives in the operator's model-conversion venv on some boxes).
+write_mcp_svg_config() {
+    local py="${PYTHON:-python3}"
+    local server="${REPO_ROOT}/scripts/mcp_raster_to_svg.py"
+    if ! command -v "$py" >/dev/null 2>&1; then
+        echo -e "${YELLOW}[!] python3 not found — skipped writing ${MCP_SVG_CONFIG}${RESET}" >&2
+        return 1
+    fi
+    if [[ ! -f "$server" ]]; then
+        echo -e "${YELLOW}[!] missing ${server} — skipped the MCP config${RESET}" >&2
+        return 1
+    fi
+    mkdir -p "$PID_DIR"
+    local tmp="${MCP_SVG_CONFIG}.tmp.$$"
+    # python writes the JSON (argv-passed: safe for spaces in REPO_ROOT).
+    if "$py" - "$tmp" "$py" "$server" <<'PYEOF'
+import json
+import os
+import sys
+
+dst, command, script = sys.argv[1], sys.argv[2], os.path.abspath(sys.argv[3])
+doc = {"mcpServers": {"raster-to-svg": {"command": command, "args": [script]}}}
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+PYEOF
+    then
+        mv "$tmp" "$MCP_SVG_CONFIG"
+        echo -e "${GREEN}[*] MCP config written:${RESET} ${MCP_SVG_CONFIG}  ${CYAN}(claude --mcp-config)${RESET}"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+        echo -e "${YELLOW}[!] could not write ${MCP_SVG_CONFIG}${RESET}" >&2
+        return 1
+    fi
 }
 
 cmd_claude() {
@@ -708,6 +758,15 @@ cmd_claude() {
         --tools default
         --system-prompt "You are Claude Code, an interactive software engineering assistant."
     )
+    # M1(g): offer the raster→vector tracer as an MCP server — but ONLY on a
+    # machine that really has it installed (helper binary + weights + the run-
+    # time config written by `./modchip svg install`).  The tracer is never a
+    # chat model and never enters the endpoint scans (§2 rule 1); this is the
+    # one place it touches the agent, and it is an explicit tool, not a route.
+    if [[ -e "$SVG_BIN_N" && -e "$SVG_MODEL" && -f "$MCP_SVG_CONFIG" ]]; then
+        extra_flags+=(--mcp-config "$MCP_SVG_CONFIG")   # array append: spaces-safe
+        echo -e "${CYAN}    SVG tracer: --mcp-config ${MCP_SVG_CONFIG}${RESET}"
+    fi
     if [[ "${MODCHIP_CLAUDE_SKIP_PERMS:-0}" == "1" ]]; then
         extra_flags=(--dangerously-skip-permissions "${extra_flags[@]}")
     fi

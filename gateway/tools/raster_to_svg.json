@@ -1,0 +1,35 @@
+{
+  "type": "function",
+  "function": {
+    "name": "raster_to_svg",
+    "description": "Trace a raster image into an editable SVG file using the local Unlimited-SVG model. Returns `path` + structural `digest`. Do not request the SVG body; edit the file at `path`.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "image_path": {
+          "type": "string",
+          "description": "Raster to trace (png/jpg/webp). Read from disk; the helper pads it to the model's 2048x2048 single view."
+        },
+        "out_path": {
+          "type": "string",
+          "description": "Where to write the .svg. Default: ${WORKSPACE_DIR}/svg/<slug>-<sha8>.svg"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["icon", "diagram", "photo"],
+          "description": "Vendor sampling profile (icon/diagram greedy, photo 0.6)."
+        },
+        "max_tokens": {
+          "type": "integer",
+          "description": "Generation budget. Default 30000 (the vendor recipe); clamped to ctx-size minus the image prefix."
+        },
+        "inline": {
+          "type": "string",
+          "enum": ["digest", "path", "svg"],
+          "description": "digest (default): path + <=1.5 KB structural digest. path: path only. svg: also embed the body — costs thousands of tokens, for humans only."
+        }
+      },
+      "required": ["image_path"]
+    }
+  }
+}

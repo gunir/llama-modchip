@@ -850,6 +850,81 @@ def run_benchmark_suite(base_url: str) -> None:
     print(f"Submit scorecard (1-click pre-filled): {CYAN}https://github.com/synchopate/llama-modchip/issues/new?{q_params}{RESET}\n")
 
 
+# ---------------------------------------------------------------- svg trace --
+# M4: `/image <path>` — the chat client is an agent surface too, but it must
+# stay token-honest: the Unlimited-SVG helper returns a path + a <=1.5 KB
+# structural digest, and that digest is ALL that enters the conversation
+# (plan decision 7).  svg_toolkit.digest() already scrubbed the chat-template
+# control sequences, and everything is truncated to SVG_TRACE_MAX_BYTES here.
+
+SVG_TRACE_MAX_BYTES = 1800
+
+#: mirrors svg_toolkit._PIPE_SAFE (N7).  The digest is already scrubbed, but
+#: this string goes straight into a prompt the gateway DSML-parses
+#: (gateway/sse_gateway.py:310-500), so the "<|" / "|>" digraphs are
+#: neutralised here as well — defence in depth for plan §8's injection row.
+_SVG_TRACE_DIGRAPHS = (("<|", "<\u00a6"), ("|>", "\u00a6>"))
+
+
+def _svg_trace_safe(msg: str) -> str:
+    """Neutralise the DSML digraphs and hard-cap at SVG_TRACE_MAX_BYTES bytes."""
+    for bad, safe in _SVG_TRACE_DIGRAPHS:
+        msg = msg.replace(bad, safe)
+    # byte-exact cap: encode, slice, and drop a split-off trailing character
+    return msg.encode("utf-8")[:SVG_TRACE_MAX_BYTES].decode("utf-8", "ignore")
+
+
+def svg_trace_message(json_text: str) -> str:
+    """Format `svg_helper.py run --json` output as a chat-safe user message.
+
+    Returns "[svg-trace] path=… bytes=… valid=… digest=<json>" truncated to
+    SVG_TRACE_MAX_BYTES *bytes* (utf-8).  Never raises: empty, malformed or
+    ok:false input collapses to a one-line note, so a refused trace (e.g. the
+    exit-75 RAM gate) can neither kill the chat loop nor flood the prompt.
+    """
+    try:
+        env = json.loads(json_text) if (json_text or "").strip() else None
+    except (ValueError, TypeError):
+        env = None
+    if not isinstance(env, dict):
+        reason = "no_json_from_helper"
+    elif not env.get("ok"):
+        bits = env.get("warnings") or ([env["error"]] if env.get("error") else [])
+        reason = "ok=false[%s]" % ",".join(" ".join(str(b).split()) for b in bits)
+    else:
+        digest = json.dumps(env.get("digest"), separators=(",", ":"))
+        return _svg_trace_safe(
+            "[svg-trace] path=%s bytes=%s valid=%s digest=%s"
+            % (env.get("path", ""), env.get("bytes", 0), env.get("valid"), digest))
+    path = env.get("path", "") if isinstance(env, dict) else ""
+    return _svg_trace_safe("[svg-trace] ok=False path=%s note=%s" % (path, reason))
+
+
+def run_svg_trace(image_path: str, timeout_s: float = 960.0) -> str:
+    """Shell out to scripts/svg_helper.py (absolute path: modchip execs chat.py
+    with the USER's cwd) and return the message to append.  Any failure —
+    missing file, non-zero exit (75 = RAM-gate refusal), timeout, garbage
+    stdout — collapses into the same one-line form."""
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "svg_helper.py")
+    target = os.path.abspath(os.path.expanduser(image_path))
+    if not os.path.isfile(target):
+        return "[svg-trace] ok=False path=%s note=image_missing" % target
+    try:
+        cp = subprocess.run(
+            [sys.executable, helper, "run", target, "--json"],
+            capture_output=True, text=True, timeout=timeout_s, check=False)
+    except subprocess.TimeoutExpired:
+        return "[svg-trace] ok=False path=%s note=timeout_%ds" % (target, int(timeout_s))
+    except OSError as exc:
+        return "[svg-trace] ok=False path=%s note=spawn_failed:%s" % (target, exc)
+    out = (cp.stdout or "").strip()
+    msg = svg_trace_message(out)
+    if cp.returncode != 0 and msg.startswith("[svg-trace] ok=False"):
+        tail = " ".join((cp.stderr or "").split())[:160]
+        msg = "%s exit=%d %s" % (msg, cp.returncode, tail)
+    return _svg_trace_safe(msg)
+
+
 def build_chat_system_prompt(model_display: str, hw_summary: str) -> str:
     custom = os.environ.get("MODCHIP_SYSTEM_PROMPT", "").strip()
     if custom:
@@ -892,7 +967,7 @@ def run_interactive_chat(base_url: str, one_shot_prompt: Optional[str] = None) -
     print(f"  • Hardware : {hw_banner}")
     print(f"  • Model    : {BOLD}{GREEN}{model_display}{RESET}")
     print(f"  • Endpoint : {CYAN}{base_url}{RESET}")
-    print(f"  • Commands : {YELLOW}/bench{RESET} │ {YELLOW}/think no|med|max{RESET} │ {YELLOW}/model{RESET} │ {YELLOW}/reset{RESET} │ {YELLOW}/exit{RESET}\n")
+    print(f"  • Commands : {YELLOW}/bench{RESET} │ {YELLOW}/think no|med|max{RESET} │ {YELLOW}/image <path>{RESET} │ {YELLOW}/model{RESET} │ {YELLOW}/reset{RESET} │ {YELLOW}/exit{RESET}\n")
 
     messages: List[Dict[str, str]] = [
         {"role": "system", "content": sys_prompt}
@@ -931,6 +1006,23 @@ def run_interactive_chat(base_url: str, one_shot_prompt: Optional[str] = None) -
             mode = parts[1].lower() if len(parts) > 1 else "no"
             think_budget = {"no": 0, "med": 4096, "max": -1}.get(mode, 0)
             print(f"{DIM}[Thinking budget set to: {mode.upper()} ({think_budget}; max_tokens >= 16384 when enabled)]{RESET}\n")
+            continue
+        # M4: /image <path> — Unlimited-SVG raster→vector helper (NOT a chat
+        # model: it is a separate binary on :8790 and never joins the chat
+        # endpoint scans).  Only the <=1800 B path+digest note is appended.
+        if user_in.lower().split(maxsplit=1)[0] == "/image":
+            parts = user_in.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                print(f"{YELLOW}[!] usage: /image <path-to-raster>  (traces it with the Unlimited-SVG helper){RESET}\n")
+                continue
+            print(f"{DIM}[*] tracing with the Unlimited-SVG helper (may take a while: ~55 t/s on CPU)…{RESET}")
+            note = run_svg_trace(parts[1].strip())
+            if note.startswith("[svg-trace] ok=False"):
+                print(f"{YELLOW}[!] {note}{RESET}")
+                print(f"{DIM}    (session unchanged — the trace was not attached){RESET}\n")
+                continue
+            messages.append({"role": "user", "content": note})
+            print(f"{DIM}[{len(note.encode('utf-8'))} B svg-trace note attached — ask about it, or keep talking]" f"{RESET}\n")
             continue
 
         messages.append({"role": "user", "content": user_in})

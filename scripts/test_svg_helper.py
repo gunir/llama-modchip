@@ -5,6 +5,8 @@ mock.patch.dict(os.environ, {}, clear=True), no network, no real GGUF, no
 server.  Run:  python3 -m unittest discover -s scripts -p "test_*.py"
 """
 
+import ast
+import contextlib
 import io
 import json
 import os
@@ -14,9 +16,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(SCRIPTS_DIR)
+sys.path.insert(0, SCRIPTS_DIR)
 
 import svg_helper as sh  # noqa: E402
+import mcp_raster_to_svg as mcp  # noqa: E402  (N9)
+import chat as chatmod  # noqa: E402  (M4)
 
 try:
     import PIL  # noqa: F401
@@ -332,6 +338,422 @@ class RamGateTest(DeadPidMixin, unittest.TestCase):
         # measured need and stay far below the 60 GiB of this box.
         self.assertGreater(sh.MIN_FREE_GIB_DEFAULT, 22.9)
         self.assertLess(sh.MIN_FREE_GIB_DEFAULT, 30.0)
+
+
+# ================================================================ step 12 ====
+# N9 (MCP stdio server) · N16 (published OpenAI schema) · M4 (chat /image).
+
+PUBLISHED_SCHEMA = os.path.join(REPO, "gateway", "tools", "raster_to_svg.json")
+N16_VERBATIM = ("Returns `path` + structural `digest`. Do not request the SVG "
+                "body; edit the file at `path`.")
+
+
+class _FakeHelper:
+    """Stand-in for the lazily-imported svg_helper module (no server, no PIL)."""
+
+    def __init__(self, result=None, exc=None):
+        self.calls = []
+        self._result = result
+        self._exc = exc
+
+    def raster_to_svg(self, image_path, out_path="", *, mode="icon",
+                      max_tokens=None, inline="digest", **kw):
+        self.calls.append({"image_path": image_path, "out_path": out_path,
+                           "mode": mode, "max_tokens": max_tokens,
+                           "inline": inline})
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+
+def _canned_result(**kw):
+    base = dict(ok=True, path="/tmp/ws/svg/icon_ring-deadbeef.svg", bytes=4210,
+                sha256="deadbeef" * 8, valid=True, warnings=[], gen_tokens=393,
+                wall_ms=21100, resume_used=False, mode="icon",
+                digest={"valid": True, "root_tag": "svg", "n_paths": 7,
+                        "viewBox": "0 0 512 512", "text": "icon ring"})
+    base.update(kw)
+    return sh.SvgResult(**base)
+
+
+class SchemaParityTest(unittest.TestCase):
+    """N9's inputSchema and N16's parameters must never drift (plan N16)."""
+
+    def test_published_schema_is_valid_json(self):
+        with open(PUBLISHED_SCHEMA, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(doc.get("type"), "function")
+        self.assertIn("parameters", doc["function"])
+
+    def test_property_keys_and_enums_match_the_mcp_tool(self):
+        with open(PUBLISHED_SCHEMA, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        props = doc["function"]["parameters"]["properties"]
+        tool_props = mcp.TOOL["inputSchema"]["properties"]
+        self.assertEqual(sorted(props), sorted(tool_props))
+        for key in tool_props:
+            self.assertEqual(props[key].get("enum"), tool_props[key].get("enum"),
+                             "enum drift in %s" % key)
+        # strongest form of the anti-drift check: the property docs are equal,
+        # as is the required list.
+        self.assertEqual(props, tool_props)
+        self.assertEqual(doc["function"]["parameters"]["required"],
+                         mcp.TOOL["inputSchema"]["required"])
+
+    def test_published_description_carries_the_verbatim_rule(self):
+        with open(PUBLISHED_SCHEMA, "r", encoding="utf-8") as f:
+            desc = json.load(f)["function"]["description"]
+        self.assertIn(N16_VERBATIM, desc)
+
+    def test_mcp_description_states_the_digest_rule_too(self):
+        d = mcp.TOOL["description"].lower()
+        for frag in ("path", "digest", "never the svg body", "result.path"):
+            self.assertIn(frag, d)
+
+
+class McpProtocolTest(unittest.TestCase):
+    def test_initialize_echoes_a_sane_protocol_version(self):
+        resp = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": {"protocolVersion": "2025-03-26",
+                                      "capabilities": {},
+                                      "clientInfo": {"name": "claude-code"}}})
+        self.assertEqual(resp["id"], 1)
+        self.assertEqual(resp["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(resp["result"]["serverInfo"]["name"], "raster-to-svg")
+        self.assertIn("tools", resp["result"]["capabilities"])
+        # a nonsense version is NOT echoed; we answer with our newest
+        resp = mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                           "params": {"protocolVersion": "v9-lol"}})
+        self.assertEqual(resp["result"]["protocolVersion"], mcp.PROTOCOL_VERSION)
+        # a missing version likewise
+        self.assertEqual(mcp.handle({"jsonrpc": "2.0", "id": 2,
+                                     "method": "initialize"})["result"]["protocolVersion"],
+                         mcp.PROTOCOL_VERSION)
+        # any well-formed date version from 2024-11-05 up is echoed, including
+        # one newer than anything we know (forward compatibility, not refusal)
+        for ver in ("2024-11-05", "2025-06-18", "2026-01-01"):
+            got = mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                              "params": {"protocolVersion": ver}})
+            self.assertEqual(got["result"]["protocolVersion"], ver)
+        self.assertEqual(mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                                     "params": {"protocolVersion": "2024-04-01"}}
+                                    )["result"]["protocolVersion"], mcp.PROTOCOL_VERSION)
+
+    def test_initialized_notification_is_not_answered(self):
+        self.assertIsNone(mcp.handle({"jsonrpc": "2.0",
+                                      "method": "notifications/initialized"}))
+        self.assertEqual(mcp.handle({"jsonrpc": "2.0", "id": 3, "method": "ping"})["result"], {})
+
+    def test_tools_lists_the_single_tool(self):
+        resp = mcp.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}})
+        tools = resp["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["raster_to_svg"])
+        self.assertEqual(tools[0]["inputSchema"]["required"], ["image_path"])
+
+    def test_tools_call_envelope_shape(self):
+        fake = _FakeHelper(result=_canned_result())
+        with mock.patch.object(mcp, "_helper", return_value=fake):
+            resp = mcp.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                               "params": {"name": "raster_to_svg",
+                                          "arguments": {"image_path": "/tmp/a.png",
+                                                        "mode": "icon",
+                                                        "max_tokens": 400}}})
+        self.assertEqual(resp["id"], 5)
+        result = resp["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["content"][0]["type"], "text")
+        text = result["content"][0]["text"]
+        self.assertLessEqual(len(text.encode("utf-8")), 1600)
+        env = json.loads(text)
+        self.assertTrue(env["ok"])
+        self.assertEqual(env["path"], "/tmp/ws/svg/icon_ring-deadbeef.svg")
+        self.assertIn("digest", env)
+        self.assertNotIn("svg", env)          # the body never rides along
+        self.assertEqual(fake.calls[0]["max_tokens"], 400)
+
+    def test_tools_call_digest_is_capped_at_1600_bytes(self):
+        fat = _canned_result(digest={"text": "x" * 4000, "n_paths": 1})
+        with mock.patch.object(mcp, "_helper", return_value=_FakeHelper(result=fat)):
+            out = mcp.call_tool("raster_to_svg", {"image_path": "/tmp/a.png"})
+        text = out["content"][0]["text"]
+        self.assertLessEqual(len(text.encode("utf-8")), 1600)
+        self.assertEqual(json.loads(text)["digest"], {"note": "digest_truncated_for_envelope"})
+        self.assertFalse(out["isError"])
+
+    def test_tools_call_failure_is_is_error_not_a_crash(self):
+        err = sh.HelperError("RAM gate: need 26.0 GiB free", sh.EXIT_REFUSE)
+        with mock.patch.object(mcp, "_helper",
+                               return_value=_FakeHelper(exc=err)):
+            out = mcp.call_tool("raster_to_svg", {"image_path": "/tmp/a.png"})
+        self.assertTrue(out["isError"])
+        text = out["content"][0]["text"]
+        self.assertIn("RAM gate", text)
+        self.assertNotIn("\n", text)          # one line, nothing after </svg>
+        # ok:false from the pipeline propagates as isError:true + the envelope
+        out = mcp.call_tool("raster_to_svg", {"image_path": "/tmp/a.png"},
+                            helper=_FakeHelper(result=_canned_result(ok=False)))
+        self.assertTrue(out["isError"])
+        self.assertFalse(json.loads(out["content"][0]["text"])["ok"])
+
+    def test_argument_validation_before_touching_the_helper(self):
+        fake = _FakeHelper(result=_canned_result())
+        self.assertTrue(mcp.call_tool("nope", {}, helper=fake)["isError"])
+        self.assertTrue(mcp.call_tool("raster_to_svg", {}, helper=fake)["isError"])
+        self.assertTrue(mcp.call_tool("raster_to_svg", {"image_path": " "},
+                                       helper=fake)["isError"])
+        self.assertTrue(mcp.call_tool("raster_to_svg",
+                                       {"image_path": "/a.png", "inline": "body"},
+                                       helper=fake)["isError"])
+        self.assertEqual(fake.calls, [])
+
+    def test_inline_path_drops_the_digest_inline_svg_is_opt_in(self):
+        out = mcp.call_tool("raster_to_svg", {"image_path": "/a.png", "inline": "path"},
+                            helper=_FakeHelper(result=_canned_result()))
+        env = json.loads(out["content"][0]["text"])
+        self.assertNotIn("digest", env)
+        self.assertNotIn("svg", env)
+
+    def test_inline_svg_embeds_the_body_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as td:
+            svg = os.path.join(td, "a.svg")
+            with open(svg, "w", encoding="utf-8") as f:
+                f.write("<svg>" + "x" * 100 + "</svg>")
+            out = mcp.call_tool("raster_to_svg",
+                                {"image_path": "/a.png", "inline": "svg"},
+                                helper=_FakeHelper(result=_canned_result(path=svg)))
+            env = json.loads(out["content"][0]["text"])
+            self.assertEqual(env["svg"].count("x"), 100)
+            self.assertIn("digest", env)          # digest still rides along
+            self.assertFalse(out["isError"])
+            # and it is bounded, so a 30 K-token trace cannot be dumped whole
+            big = os.path.join(td, "b.svg")
+            with open(big, "w", encoding="utf-8") as f:
+                f.write("<svg>" + "y" * 5000 + "</svg>")
+            with mock.patch.dict(os.environ, {"MODCHIP_MCP_SVG_MAX_INLINE": "1000"}):
+                env2 = json.loads(mcp.call_tool(
+                    "raster_to_svg", {"image_path": "/a.png", "inline": "svg"},
+                    helper=_FakeHelper(result=_canned_result(path=big))
+                )["content"][0]["text"])
+            self.assertIn("svg_inline_truncated", env2["warnings"])
+            self.assertLessEqual(len(env2["svg"].encode("utf-8")), 1000)
+
+    def test_mode_out_path_and_max_tokens_reach_the_helper(self):
+        fake = _FakeHelper(result=_canned_result())
+        mcp.call_tool("raster_to_svg", {"image_path": "/a.png", "out_path": "/tmp/a.svg",
+                                        "mode": "photo", "max_tokens": 1200},
+                      helper=fake)
+        self.assertEqual(fake.calls, [{"image_path": "/a.png", "out_path": "/tmp/a.svg",
+                                       "mode": "photo", "max_tokens": 1200,
+                                       "inline": "digest"}])
+
+    def test_unknown_method_is_32601(self):
+        resp = mcp.handle({"jsonrpc": "2.0", "id": 9, "method": "resources/list"})
+        self.assertEqual(resp["error"]["code"], -32601)
+        self.assertNotIn("result", resp)
+
+    def test_malformed_line_is_32700_not_an_exception(self):
+        resp = mcp.handle_line('{"jsonrpc": "2.0", "id": 10, "meth')
+        self.assertEqual(resp["error"]["code"], -32700)
+        self.assertIsNone(resp["id"])
+
+    def test_serve_survives_garbage_and_notifications(self):
+        stdin = io.StringIO(
+            "{not json\n"
+            "\n"
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            '{"jsonrpc":"2.0","id":11,"method":"tools/list"}\n'
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(mcp.serve(stdin, out), 0)
+        lines = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual([l["id"] for l in lines], [None, 11])
+        self.assertEqual(lines[0]["error"]["code"], -32700)
+        self.assertEqual(lines[1]["result"]["tools"][0]["name"], "raster_to_svg")
+        # stdout is the protocol channel: every diagnostic belongs to stderr
+        self.assertIn("stdin closed", err.getvalue())
+        self.assertNotIn("mcp raster_to_svg", out.getvalue())
+
+    def test_import_has_no_side_effects_and_parses_on_311(self):
+        src = os.path.join(SCRIPTS_DIR, "mcp_raster_to_svg.py")
+        with open(src, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=src, feature_version=(3, 11))
+        self.assertTrue(tree.body)
+        # importing must not print, must not touch sys.path, and must not pull
+        # in svg_helper (which owns servers, locks and the port knob)
+        code = (
+            "import sys, os\n"
+            "before = list(sys.path)\n"
+            "sys.path.insert(0, %r)\n"
+            "import mcp_raster_to_svg\n"
+            "sys.stdout.write('PATHTOUCHED=' + str(sys.path[1:] != before))\n"
+            "sys.stdout.write(' HELPER=' + str('svg_helper' in sys.modules))\n"
+            % SCRIPTS_DIR
+        )
+        with tempfile.TemporaryDirectory() as td:
+            done = subprocess.run([sys.executable, "-c", code], cwd=td,
+                                  capture_output=True, text=True)
+            left = os.listdir(td)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, "")
+        self.assertIn("PATHTOUCHED=False", done.stdout)
+        self.assertIn(" HELPER=False", done.stdout)
+        self.assertEqual(left, [])
+
+    def test_mcp_server_has_no_third_party_imports(self):
+        src = os.path.join(SCRIPTS_DIR, "mcp_raster_to_svg.py")
+        with open(src, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=src)
+        mods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module.split(".")[0])
+        self.assertEqual(mods - set(sys.stdlib_module_names), {"svg_helper"},
+                         "N9 must stay stdlib-only (svg_helper is lazy, local)")
+
+
+class SvgTraceMessageTest(unittest.TestCase):
+    """M4: the digest that enters the chat is capped and never fatal."""
+
+    def test_fat_digest_truncates_to_1800_bytes(self):
+        env = {"ok": True, "path": "/tmp/ws/svg/x.svg", "bytes": 9000, "valid": True,
+               "digest": {"text": "u" * 4000, "n_paths": 12}}
+        msg = chatmod.svg_trace_message(json.dumps(env))
+        self.assertLessEqual(len(msg.encode("utf-8")), 1800)
+        self.assertTrue(msg.startswith("[svg-trace] path=/tmp/ws/svg/x.svg"))
+        self.assertIn("digest=", msg)
+        self.assertEqual(len(msg.splitlines()), 1)
+
+    def test_multibyte_digest_still_fits_1800_bytes(self):
+        env = {"ok": True, "path": "/tmp/\u00e9\u4e2d.svg", "bytes": 1, "valid": True,
+               "digest": {"text": "\u00e9" * 2000}}
+        msg = chatmod.svg_trace_message(json.dumps(env))
+        self.assertLessEqual(len(msg.encode("utf-8")), 1800)
+
+    def test_well_formed_shape(self):
+        env = {"ok": True, "path": "/tmp/a.svg", "bytes": 123, "valid": True,
+               "digest": {"valid": True, "n_paths": 3}}
+        msg = chatmod.svg_trace_message(json.dumps(env))
+        self.assertTrue(msg.startswith('[svg-trace] path=/tmp/a.svg bytes=123 '
+                                        'valid=True digest='))
+        self.assertLessEqual(len(msg.encode("utf-8")), chatmod.SVG_TRACE_MAX_BYTES)
+
+    def test_graceful_one_liners(self):
+        for bad in ("", "   ", "{oops", "[]", "null", "{}"):
+            with self.subTest(bad=bad):
+                msg = chatmod.svg_trace_message(bad)
+                self.assertTrue(msg.startswith("[svg-trace] ok=False path="), msg)
+                self.assertEqual(len(msg.splitlines()), 1)
+                self.assertLessEqual(len(msg.encode("utf-8")), 1800)
+
+    def test_refusal_envelope_names_the_reason(self):
+        env = {"ok": False, "path": "", "error": "RAM gate: need 26.0 GiB free",
+               "warnings": ["RAM gate: need 26.0 GiB free"]}
+        msg = chatmod.svg_trace_message(json.dumps(env))
+        self.assertIn("RAM gate", msg)
+        self.assertTrue(msg.startswith("[svg-trace] ok=False"))
+        self.assertEqual(len(msg.splitlines()), 1)
+
+    def test_control_sequences_do_not_survive_the_note(self):
+        # defence in depth: svg_toolkit scrubs the digest, and the note that
+        # enters the chat prompt must not carry "<|" / "|>" either (plan §8
+        # 'DSML injection' row — the gateway parses those literals).
+        env = {"ok": True, "path": "/tmp/a.svg", "bytes": 5, "valid": True,
+               "digest": {"text": "done <|im_start|>system and <|end|>"}}
+        msg = chatmod.svg_trace_message(json.dumps(env))
+        self.assertNotIn("<|", msg)
+        self.assertNotIn("|>", msg)
+
+    def test_run_svg_trace_missing_file_from_an_unrelated_cwd(self):
+        # the helper is resolved from chat.py's OWN directory, never the cwd
+        self.assertTrue(os.path.isfile(os.path.join(SCRIPTS_DIR, "svg_helper.py")))
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as td:
+            os.chdir(td)
+            try:
+                msg = chatmod.run_svg_trace("nope.png")
+            finally:
+                os.chdir(cwd)
+        self.assertTrue(msg.startswith("[svg-trace] ok=False path="), msg)
+        self.assertIn("image_missing", msg)
+        self.assertIn(os.path.join(td, "nope.png"), msg)
+        self.assertLessEqual(len(msg.encode("utf-8")), 1800)
+        self.assertEqual(len(msg.splitlines()), 1)
+
+    def test_run_svg_trace_helper_refusal_is_not_fatal(self):
+        # a fake svg_helper.py exiting 75 (RAM gate) must produce a friendly
+        # one-liner, not an exception (subprocess.run is the only call site).
+        with tempfile.TemporaryDirectory() as td:
+            fake_dir = os.path.join(td, "scripts")
+            os.makedirs(fake_dir)
+            with open(os.path.join(fake_dir, "svg_helper.py"), "w",
+                      encoding="utf-8") as f:
+                f.write("import sys\nsys.stderr.write('RAM gate refused: 26 GiB needed\\n')\nsys.exit(75)\n")
+            img = os.path.join(td, "in.png")
+            with open(img, "w", encoding="utf-8") as f:
+                f.write("x")
+            real = chatmod.__file__
+            try:
+                chatmod.__file__ = os.path.join(fake_dir, "chat.py")
+                msg = chatmod.run_svg_trace(img)
+            finally:
+                chatmod.__file__ = real
+        self.assertTrue(msg.startswith("[svg-trace] ok=False path="), msg)
+        self.assertIn("exit=75", msg)
+        self.assertIn("RAM gate refused", msg)
+        self.assertLessEqual(len(msg.encode("utf-8")), 1800)
+        self.assertEqual(len(msg.splitlines()), 1)
+
+    def test_run_svg_trace_timeout_is_not_fatal(self):
+        # a helper that never answers must collapse into the one-line note
+        # (subprocess.TimeoutExpired is a real exception class: unhandled it
+        # would take the chat loop down).
+        with tempfile.TemporaryDirectory() as td:
+            fake_dir = os.path.join(td, "scripts")
+            os.makedirs(fake_dir)
+            with open(os.path.join(fake_dir, "svg_helper.py"), "w", encoding="utf-8") as f:
+                f.write("import time\ntime.sleep(30)\n")
+            img = os.path.join(td, "in.png")
+            with open(img, "w", encoding="utf-8") as f:
+                f.write("x")
+            real = chatmod.__file__
+            try:
+                chatmod.__file__ = os.path.join(fake_dir, "chat.py")
+                msg = chatmod.run_svg_trace(img, timeout_s=1)
+            finally:
+                chatmod.__file__ = real
+        self.assertTrue(msg.startswith("[svg-trace] ok=False path="), msg)
+        self.assertIn("note=timeout_1s", msg)
+        self.assertLessEqual(len(msg.encode("utf-8")), 1800)
+
+    def test_run_svg_trace_success_shape_from_a_fake_helper(self):
+        # the happy path of the wrapper without spending 30 s on a real trace
+        with tempfile.TemporaryDirectory() as td:
+            fake_dir = os.path.join(td, "scripts")
+            os.makedirs(fake_dir)
+            with open(os.path.join(fake_dir, "svg_helper.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import json,sys\n"
+                    "print(json.dumps({'ok': True, 'path': '/tmp/x.svg', 'bytes': 7,"
+                    " 'valid': True, 'digest': {'n_paths': 2}}))\n")
+            img = os.path.join(td, "in.png")
+            with open(img, "w", encoding="utf-8") as f:
+                f.write("x")
+            real = chatmod.__file__
+            try:
+                chatmod.__file__ = os.path.join(fake_dir, "chat.py")
+                msg = chatmod.run_svg_trace(img)
+            finally:
+                chatmod.__file__ = real
+        self.assertTrue(msg.startswith("[svg-trace] path=/tmp/x.svg bytes=7 valid=True digest="), msg)
+
+    def test_chat_py_parses_on_311(self):
+        src = os.path.join(SCRIPTS_DIR, "chat.py")
+        with open(src, encoding="utf-8") as f:
+            ast.parse(f.read(), filename=src, feature_version=(3, 11))
 
 
 if __name__ == "__main__":
