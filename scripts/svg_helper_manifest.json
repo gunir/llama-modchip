@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "artifact_set": "unlimited-svg-q8-2048-v1",
+  "source": {
+    "repo": "baidu/Unlimited-SVG",
+    "rev": "b639846504cd82058351bd2db65da17c4a848b6c",
+    "license": "mit",
+    "checkpoint_sha256": "50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc"
+  },
+  "converter": {
+    "script": "scripts/convert_unlimited_svg.py",
+    "repo_rev": "6cfd1e557c7c8ad9c7a47233f617aceeb561e9ef",
+    "engine_patch": "patches/upstream/unlimited-svg-mtmd-v1.patch",
+    "b12604": "46eb1742db6d2caec1bfa848c5702b1bdcc815e5",
+    "pin_source": "verified_reproducible"
+  },
+  "channels": {
+    "local": {
+      "files": [
+        {
+          "file": "Unlimited-SVG-Q8_0.gguf",
+          "bytes": 3126505888,
+          "sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c"
+        },
+        {
+          "file": "mmproj-Unlimited-SVG-2048-F16.gguf",
+          "bytes": 866140640,
+          "sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04"
+        }
+      ]
+    },
+    "ref": {
+      "repo": "markldn/Unlimited-SVG-GGUF",
+      "rev": "f54081eec87ea8d3d93a6103e026ef5bdd2ee8f8",
+      "files": [
+        {
+          "file": "Unlimited-SVG-Q8_0.gguf",
+          "bytes": 3125988384,
+          "sha256": "e35778a7dd13d9cf1fa2a506e918c3d665d90226a5054f36d1a410db0dcfcaa1"
+        },
+        {
+          "file": "mmproj-Unlimited-SVG-F16.gguf",
+          "bytes": 825245696,
+          "sha256": "e227ad3627b131b3cf6b3a97d15135f30cacd45df3925b377bfbd15d1805f13a"
+        }
+      ]
+    },
+    "oracle": {
+      "repo": "Xylolabs/Unlimited-SVG-GGUF",
+      "rev": "8c07179d6640d0fbd4c38e603d65e4a99ca2d3a2",
+      "files": [
+        {
+          "file": "mmproj-Unlimited-SVG-BF16.gguf",
+          "bytes": 867582080,
+          "sha256": "b2dbddb377e0da59512e471fa47851b0da8a4e684be088a2079146b2527831d8"
+        }
+      ],
+      "usage": "numeric oracle for position tables; never executed"
+    }
+  }
+}
