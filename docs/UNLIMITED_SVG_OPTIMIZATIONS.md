@@ -253,13 +253,21 @@ number is the real warm+busy footprint, **22.9 GiB**, plus ~3.1 GiB slack:
 | Generation slack | ~3.1 GiB | thread stacks, 30 K-token buffers, page-cache churn |
 
 Below the floor the helper **refuses** (exit 75) with the reclaim command printed,
-instead of OOM-killing a mid-trace request. Two honest caveats: (a) the plan asked
-for the measurement *with the ~45–48 GiB chat server resident*, which this box
-cannot do (no chat model installed) — the threshold is helper-only, and chat
-co-residency only changes whether the gate *passes*, never the helper's own need;
-(b) `ulimit -l` is 8 MiB on this host, so the kernel refuses the actual mlock
-(logged, non-fatal) — `-lm mlock` still selects the non-mmap load mode the gate's
-arithmetic assumes.
+instead of OOM-killing a mid-trace request. The gate is checked **twice**, because
+the two phases that allocate are separate: once before launch (26.0 GiB, above)
+and once again **before the first POST** (`REQUEST_GRAPH_GIB_DEFAULT = 18.5`,
+`MODCHIP_SVG_MIN_FREE_GIB_REQUEST`) — the +18.4 GiB graph arrives at *request*
+time, so `svg start` → `modchip start` (a chat model, tens of GiB) → `svg run`
+is exactly the plan's "OOM kill of the helper while a chat model is resident"
+row. The request gate is skipped once the running server's RSS already proves the
+graph is allocated (it cannot be allocated twice), and is measured the same way:
+fresh server RSS 4.79 GiB → 23.4 GiB on the first image. Two honest caveats:
+(a) the plan asked for the measurement *with the ~45–48 GiB chat server resident*,
+which this box cannot do (no chat model installed) — the threshold is helper-only,
+and chat co-residency only changes whether the gate *passes*, never the helper's
+own need; (b) `ulimit -l` is 8 MiB on this host, so the kernel refuses the actual
+mlock (logged, non-fatal) — `-lm mlock` still selects the non-mmap load mode the
+gate's arithmetic assumes.
 
 ### Cores
 
@@ -275,8 +283,25 @@ lowest-numbered one), else the top 4 logical CPUs. `-t 4 -tb 4` by default
 One server, `--parallel 1`, and an agent-level `flock run/svg_server.lock`:
 concurrent callers serialise, and a waiter that exceeds `MODCHIP_SVG_TIMEOUT_S`
 (900 s) gets `ok:false, warnings:["locked"]` rather than queueing behind a
-30 K-token stall. A reaper spawned by `start` unloads a server idle longer than
+30 K-token stall. Starting is serialised too, under a **second** lock
+(`run/svg_server.start.lock`): the launcher already holds the request lock on the
+`run` path and `flock` ownership is per open file descriptor, so re-locking the
+same file would deadlock a process against itself. Two overlapping `svg start`
+calls now leave one server and one honest pid file; a live pid is never
+overwritten, and a server already answering on the port with our alias is adopted
+— but only after its provenance is verified from the log (a foreign or unpatched
+server carrying our alias is refused, exit 75; if no log is readable because it
+belongs to another workspace, the adoption is allowed with an explicit warning).
+A reaper spawned by `start` unloads a server idle longer than
 `MODCHIP_SVG_IDLE_SEC` (300 s) — and always skips a BUSY (lock-held) server.
+`stop` takes the lock and holds it across the kill, so a request that arrives
+between the check and the signal cannot be hit by surprise.
+
+Each fresh launch rotates `logs/svg_server.log` to `.1`. That is not housekeeping
+for its own sake: `-lv 4` is mandatory for provenance, and "tiles = 0" is proven
+by the *absence* of the `preproc_tiles` line, so an unbounded log would let one
+historical 1024/9 start (e.g. the patch-revert check of build step 2) poison
+every later correct start.
 
 ### Measured throughput (corrects the plan's 90 t/s projection)
 
