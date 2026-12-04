@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# install_svg_helper.sh — Unlimited-SVG weight-channel installer (plan §4.1 N6)
+# ==============================================================================
+# Installs and verifies the raster->vector helper weights for the three
+# channels of plan §2 boundary rule 4, with ONE destination per channel and a
+# hard allow-list around it:
+#
+#   local   ${WORKSPACE_DIR}/models/svg    our own conversion — the ONLY
+#                                          shipping channel; files are produced
+#                                          by scripts/build_unlimited_svg_gguf.sh
+#                                          and their pins are read from
+#                                          scripts/svg_helper_manifest.json
+#                                          (that script is the single writer;
+#                                          this script never hard-codes them)
+#   ref     ${DIST}/ref                    markldn/Unlimited-SVG-GGUF bake-off
+#                                          baseline — physically unable to land
+#                                          in models/svg/ (see resolve_dest)
+#   oracle  ${DIST}/oracle                 Xylolabs mmproj — numeric oracle for
+#                                          position-table interpolation only,
+#                                          never executed
+#
+# resolve_dest() aborts with exit 4 when the destination is a symlink or its
+# realpath escapes the channel's allow-list prefix, and — for ref/oracle write
+# paths — when the destination would be visible through
+# ${WORKSPACE_DIR}/models/svg (e.g. someone symlinked models/svg -> ${DIST}/ref
+# and then ran a ref download: writing there WOULD put ref weights in the
+# shipping directory, so we refuse instead).
+#
+# Usage:
+#   ./scripts/install_svg_helper.sh [--channel local|ref|oracle] [--dist-only]
+#                                   [--force] [--verify-only] [--print-pins [channel]]
+#
+#   --channel <c>        which channel to act on (default: local)
+#   --dist-only          only ever touch ${DIST} (ref/oracle already do; with
+#                        --channel local on a write path this is an error,
+#                        because the local write path is models/svg)
+#   --force              allow install_local() to overwrite a DIFFERENT file
+#   --verify-only        check every expected file of the channel against the
+#                        pins and exit; writes nothing
+#   --print-pins [c]     print the channel pins as one JSON object on stdout
+#                        ({"repo":…,"rev":…,"files":[{"file":…,"bytes":…,"sha256":…}]})
+#                        and exit 0; all logging goes to stderr so the stdout of
+#                        this mode is machine-readable.  This is how
+#                        scripts/build_unlimited_svg_gguf.sh (the manifest
+#                        writer) reads the ref/oracle pins without duplicating
+#                        the constants below.
+#   --help, -h           this text
+#
+# Environment — no path is hard-coded in this file:
+#   MODCHIP_SVG_DIST   dist volume for ref/oracle channels
+#                      default ${NVME:-$HOME}/modchip-svg-dist
+#   NVME               roomy volume mount                 default $HOME
+#   WORKSPACE_DIR      modchip workspace root
+#                      default ${NVME:-$HOME}/modchip-workspace
+#
+# Pinned artefacts (plan §1.3 F17/F19; read from the HF API at the cited revs —
+# a third-party re-upload therefore fails LOUDLY here, plan §8 "Third-party
+# repos re-uploaded"; the shipping channel is always local):
+#   ref     markldn/Unlimited-SVG-GGUF @ f54081eec87ea8d3d93a6103e026ef5bdd2ee8f8
+#           Unlimited-SVG-Q8_0.gguf        3,125,988,384 B  (F17)
+#           mmproj-Unlimited-SVG-F16.gguf    825,245,696 B  (F17)
+#   oracle  Xylolabs/Unlimited-SVG-GGUF @ 8c07179d6640d0fbd4c38e603d65e4a99ca2d3a2
+#           mmproj-Unlimited-SVG-BF16.gguf   867,582,080 B  (F19; the bytes are
+#           pinned, the sha256 was NOT published upstream — the value below is
+#           the first observed hash, computed by this script's own verify())
+#
+# Exit codes:
+#   0  everything verified / installed
+#   1  usage error, download failure, missing source, refused overwrite
+#   3  verification mismatch (prints file + expected/actual first 12 hex)
+#   4  destination allow-list violation (symlink or realpath escape)
+# ==============================================================================
+set -euo pipefail
+
+log() { printf '%s\n' "$*" >&2; }
+die() { printf '[!] ERROR: %s\n' "$*" >&2; exit 1; }
+die_verify() { printf '[!] VERIFY: %s\n' "$*" >&2; exit 3; }
+die_dest() { printf '[!] ALLOW-LIST: %s\n' "$*" >&2; exit 4; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# ----------------------------------------------------------------- constants --
+HF_BASE="https://huggingface.co"
+MANIFEST="${REPO_ROOT}/scripts/svg_helper_manifest.json"
+MANIFEST_WRITER="scripts/build_unlimited_svg_gguf.sh"
+
+# channel pins: one entry per file, "<name>\t<bytes>\t<sha256>"  ("" sha = size-only)
+REF_REPO="markldn/Unlimited-SVG-GGUF"
+REF_REV="f54081eec87ea8d3d93a6103e026ef5bdd2ee8f8"
+REF_FILES=(
+    "Unlimited-SVG-Q8_0.gguf	3125988384	e35778a7dd13d9cf1fa2a506e918c3d665d90226a5054f36d1a410db0dcfcaa1"
+    "mmproj-Unlimited-SVG-F16.gguf	825245696	e227ad3627b131b3cf6b3a97d15135f30cacd45df3925b377bfbd15d1805f13a"
+)
+ORACLE_REPO="Xylolabs/Unlimited-SVG-GGUF"
+ORACLE_REV="8c07179d6640d0fbd4c38e603d65e4a99ca2d3a2"
+ORACLE_FILES=(
+    "mmproj-Unlimited-SVG-BF16.gguf	867582080	b2dbddb377e0da59512e471fa47851b0da8a4e684be088a2079146b2527831d8"
+)
+# expected file names of the local channel (M5(iv) checks the manifest against
+# these); bytes+sha256 come from ${MANIFEST} at runtime — never transcribed.
+LOCAL_FILE_NAMES=(
+    "Unlimited-SVG-Q8_0.gguf"
+    "mmproj-Unlimited-SVG-2048-F16.gguf"
+)
+
+DIST="${MODCHIP_SVG_DIST:-${NVME:-$HOME}/modchip-svg-dist}"
+WORKSPACE_DIR="${WORKSPACE_DIR:-${NVME:-$HOME}/modchip-workspace}"
+
+CHANNEL="local"
+DIST_ONLY=0
+FORCE=0
+VERIFY_ONLY=0
+PRINT_PINS=0
+
+# active-channel globals, filled by set_channel()
+CHANNEL_REPO=""
+CHANNEL_REV=""
+CHANNEL_FILES=()
+DEST_DIR=""
+
+usage() {
+    awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "${BASH_SOURCE[0]}"
+}
+
+# -------------------------------------------------------------------- flags ---
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --channel)
+            [[ $# -ge 2 ]] || die "--channel needs one of: local|ref|oracle"
+            case "$2" in
+                local|ref|oracle) CHANNEL="$2" ;;
+                *) die "invalid --channel '$2' (expected local|ref|oracle)" ;;
+            esac
+            shift 2 ;;
+        --dist-only)  DIST_ONLY=1;  shift ;;
+        --force)      FORCE=1;      shift ;;
+        --verify-only) VERIFY_ONLY=1; shift ;;
+        --print-pins)
+            PRINT_PINS=1
+            if [[ $# -ge 2 && "$2" != -* ]]; then
+                case "$2" in
+                    local|ref|oracle) CHANNEL="$2"; shift ;;
+                    *) die "invalid --print-pins channel '$2' (expected local|ref|oracle)" ;;
+                esac
+            fi
+            shift ;;
+        --help|-h) usage; exit 0 ;;
+        *) printf '[!] ERROR: unknown argument: %s\n' "$1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+# -------------------------------------------------------------- path helpers ---
+# fully resolve a path, tolerating missing trailing components (GNU realpath
+# -m; python3 fallback for hosts without it)
+abspath_canonical() {
+    local p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "$p"
+    else
+        python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$p"
+    fi
+}
+
+# ----------------------------------------------------------------- pin lookup --
+set_channel() {
+    local channel="$1"
+    CHANNEL="$channel"
+    case "$channel" in
+        ref)
+            CHANNEL_REPO="$REF_REPO"; CHANNEL_REV="$REF_REV"; CHANNEL_FILES=("${REF_FILES[@]}") ;;
+        oracle)
+            CHANNEL_REPO="$ORACLE_REPO"; CHANNEL_REV="$ORACLE_REV"; CHANNEL_FILES=("${ORACLE_FILES[@]}") ;;
+        local)
+            CHANNEL_REPO=""; CHANNEL_REV=""; CHANNEL_FILES=()
+            load_local_pins ;;
+        *) die "internal: unknown channel '$channel'" ;;
+    esac
+}
+
+# channels.local.files[] of the manifest -> "<name>\t<bytes>\t<sha>" lines.
+# stdlib json only (no jq).  Absent manifest: the message names its writer.
+manifest_local_pins() {
+    [[ -f "$MANIFEST" ]] || return 1
+    python3 - "$MANIFEST" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+files = manifest["channels"]["local"]["files"]
+for entry in files:
+    print("%s\t%d\t%s" % (entry["file"], int(entry["bytes"]), entry["sha256"]))
+PYEOF
+}
+
+load_local_pins() {
+    local lines entry name
+    if ! lines="$(manifest_local_pins 2>/dev/null)"; then
+        if [[ ! -f "$MANIFEST" ]]; then
+            die_verify "manifest not found: ${MANIFEST} — the 'local' channel pins are written by ${MANIFEST_WRITER} (run it first, or use --channel ref|oracle)"
+        fi
+        die "cannot read channels.local.files from ${MANIFEST} (writer: ${MANIFEST_WRITER})"
+    fi
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] && CHANNEL_FILES+=("$entry")
+    done <<< "$lines"
+    [[ ${#CHANNEL_FILES[@]} -gt 0 ]] || die "channels.local.files is empty in ${MANIFEST} (writer: ${MANIFEST_WRITER})"
+    for name in "${LOCAL_FILE_NAMES[@]}"; do
+        local found=0
+        for entry in "${CHANNEL_FILES[@]}"; do
+            [[ "${entry%%$'\t'*}" == "$name" ]] && found=1 && break
+        done
+        [[ $found -eq 1 ]] || die "manifest ${MANIFEST} has no entry for expected local file '$name' (writer: ${MANIFEST_WRITER})"
+    done
+}
+
+# ------------------------------------------------------------- dest allow-list --
+# Sets DEST_DIR to the canonical destination or aborts with exit 4.
+resolve_dest() {
+    local channel="$1" template allow_dir resolved base
+    case "$channel" in
+        local)  template="${WORKSPACE_DIR}/models/svg" ;;
+        ref)    template="${DIST}/ref" ;;
+        oracle) template="${DIST}/oracle" ;;
+        *) die "internal: unknown channel '$channel'" ;;
+    esac
+    if [[ -L "$template" ]]; then
+        die_dest "destination for channel '$channel' is a symlink: ${template} -> $(readlink -- "$template" 2>/dev/null || echo '?')"
+    fi
+    resolved="$(abspath_canonical "$template")"
+    allow_dir="$(abspath_canonical "$(dirname -- "$template")")"
+    base="$(basename -- "$template")"
+    if [[ "$resolved" != "${allow_dir}/${base}" ]]; then
+        die_dest "destination realpath escapes the allow-list for channel '$channel': ${resolved} (allowed: ${allow_dir}/${base})"
+    fi
+    DEST_DIR="$resolved"
+    # Enforcement of §2 rule 4 on the WRITE paths of ref/oracle: the resolved
+    # destination must never be inside (or be) the directory the helper server
+    # loads shipping weights from — covers BOTH models/svg -> ${DIST}/ref and a
+    # ${DIST} that resolves into models/svg.  --dist-only does not exempt this:
+    # a download into ${DIST}/ref IS a write into models/svg when it is such a
+    # symlink.  (verify-only writes nothing and is exempt.)
+    if [[ "$channel" != "local" ]]; then
+        local ws_resolved
+        ws_resolved="$(abspath_canonical "${WORKSPACE_DIR}/models/svg")"
+        if [[ "$DEST_DIR" == "$ws_resolved" || "$DEST_DIR" == "$ws_resolved/"* ]]; then
+            die_dest "channel '$channel' destination ${DEST_DIR} is visible through ${WORKSPACE_DIR}/models/svg — only the 'local' channel may land there (remove the symlink)"
+        fi
+    fi
+}
+
+# -------------------------------------------------------------------- verify --
+# streamed sha256 (modchip's compute_sha256 idiom)
+compute_sha256() {
+    local f="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$f" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -- "$f" | awk '{print $1}'
+    else
+        python3 - "$f" <<'PYEOF'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fp:
+    for chunk in iter(lambda: fp.read(1048576), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PYEOF
+    fi
+}
+
+file_bytes() {
+    wc -c < "$1" | tr -d '[:space:]'
+}
+
+# quiet-able logging used by verify()
+VERIFY_QUIET=0
+vlog() { [[ "$VERIFY_QUIET" == 1 ]] || log "$*"; }
+
+# verify(path, expected_bytes, expected_sha256) -> rc  (0 = matches)
+verify() {
+    local path="$1" expected_bytes="$2" expected_sha="$3"
+    if [[ ! -f "$path" ]]; then
+        vlog "[!] MISSING  ${path}"
+        return 1
+    fi
+    local actual_bytes
+    actual_bytes="$(file_bytes "$path")"
+    if [[ "$actual_bytes" != "$expected_bytes" ]]; then
+        vlog "[!] SIZE MISMATCH  ${path}"
+        vlog "      expected bytes:  ${expected_bytes}"
+        vlog "      actual bytes:    ${actual_bytes}"
+        return 1
+    fi
+    if [[ -z "$expected_sha" ]]; then
+        local observed_sha
+        observed_sha="$(compute_sha256 "$path")"
+        vlog "[i] UNPINNED sha256 for ${path} — size-only check; observed ${observed_sha} (pin it)"
+        return 0
+    fi
+    local actual_sha
+    actual_sha="$(compute_sha256 "$path")"
+    if [[ "$actual_sha" == "$expected_sha" ]]; then
+        vlog "[ok] ${path} (${actual_bytes} B, sha256 ${actual_sha:0:12}…)"
+        return 0
+    fi
+    vlog "[!] HASH MISMATCH  ${path}"
+    vlog "      expected sha256: ${expected_sha:0:12}…"
+    vlog "      actual sha256:   ${actual_sha:0:12}…"
+    return 1
+}
+
+# --------------------------------------------------------------------- fetch ---
+fetch() {
+    local entry name bytes sha target part url
+    mkdir -p -- "$DEST_DIR" || die "cannot create destination: ${DEST_DIR}"
+    for entry in "${CHANNEL_FILES[@]}"; do
+        IFS=$'\t' read -r name bytes sha <<< "$entry"
+        target="${DEST_DIR}/${name}"
+        # cached? (a corrupt/stale file falls through and is re-fetched)
+        if [[ -f "$target" ]]; then
+            VERIFY_QUIET=1
+            if verify "$target" "$bytes" "$sha"; then
+                VERIFY_QUIET=0
+                log "[cached] ${target}"
+                continue
+            fi
+            VERIFY_QUIET=0
+            log "[i] existing file failed verification, re-downloading: ${target}"
+        fi
+        url="${HF_BASE}/${CHANNEL_REPO}/resolve/${CHANNEL_REV}/${name}"
+        part="${DEST_DIR}/.${name}.part"
+        log "[fetch] ${url}"
+        if ! curl -fL --retry 3 -o "$part" "$url"; then
+            rm -f -- "$part"
+            die "download failed: ${url}"
+        fi
+        # verify BEFORE the rename; a bad download never becomes the artefact
+        if ! verify "$part" "$bytes" "$sha"; then
+            rm -f -- "$part"
+            die_verify "downloaded file failed verification: ${name} (channel '${CHANNEL}' from ${CHANNEL_REPO}@${CHANNEL_REV:0:12}…)"
+        fi
+        mv -f -- "$part" "$target"
+        log "[ok] installed ${target}"
+    done
+}
+
+# ------------------------------------------------------------- install local ---
+# Copies the locally-built channel artefacts from ${DIST} into models/svg,
+# verifying at the destination after the copy.
+install_local() {
+    local entry name bytes sha src target rc
+    for entry in "${CHANNEL_FILES[@]}"; do
+        IFS=$'\t' read -r name bytes sha <<< "$entry"
+        src="${DIST}/${name}"
+        target="${DEST_DIR}/${name}"
+        [[ -f "$src" ]] || die "local channel source missing: ${src} — it is produced by ${MANIFEST_WRITER}"
+        rc=0
+        if [[ -f "$target" ]]; then
+            VERIFY_QUIET=1
+            verify "$target" "$bytes" "$sha" || rc=$?
+            VERIFY_QUIET=0
+            if [[ $rc -eq 0 ]]; then
+                log "[cached] ${target} (already matches pins)"
+                continue
+            fi
+            if [[ "$FORCE" != 1 ]]; then
+                verify "$target" "$bytes" "$sha" || true   # print expected/actual
+                die "refusing to overwrite a DIFFERENT file: ${target} (use --force)"
+            fi
+            log "[i] --force: replacing ${target}"
+        fi
+        mkdir -p -- "$DEST_DIR" || die "cannot create destination: ${DEST_DIR}"
+        cp -f -- "$src" "$target" || die "copy failed: ${src} -> ${target}"
+        if ! verify "$target" "$bytes" "$sha"; then
+            die_verify "post-copy verification failed: ${target} (source ${src})"
+        fi
+        log "[ok] installed ${target}"
+    done
+}
+
+# ------------------------------------------------------------- verify_only() ---
+verify_only() {
+    local entry name bytes sha ok=0
+    for entry in "${CHANNEL_FILES[@]}"; do
+        IFS=$'\t' read -r name bytes sha <<< "$entry"
+        verify "${DEST_DIR}/${name}" "$bytes" "$sha" || ok=1
+    done
+    if [[ $ok -eq 0 ]]; then
+        log "[ok] channel '${CHANNEL}': all ${#CHANNEL_FILES[@]} file(s) verified in ${DEST_DIR}"
+    else
+        log "[!] channel '${CHANNEL}': verification FAILED in ${DEST_DIR}"
+    fi
+    return $ok
+}
+
+# ------------------------------------------------------------- print-pins() ---
+print_pins() {
+    local entry
+    {
+        printf '%s\n' "$CHANNEL" "$CHANNEL_REPO" "$CHANNEL_REV"
+        for entry in "${CHANNEL_FILES[@]}"; do printf '%s\n' "$entry"; done
+    } | python3 -c '
+import json, sys
+lines = sys.stdin.read().splitlines()
+channel, repo, rev = lines[0], lines[1], lines[2]
+files = []
+for line in lines[3:]:
+    name, size, digest = line.split("\t")
+    files.append({"file": name, "bytes": int(size), "sha256": digest})
+out = {"channel": channel, "files": files}
+if repo:
+    out["repo"] = repo
+if rev:
+    out["rev"] = rev
+print(json.dumps(out, indent=None, sort_keys=False))
+'
+}
+
+# --------------------------------------------------------------------- main ---
+if [[ "$PRINT_PINS" == 1 ]]; then
+    set_channel "$CHANNEL"
+    print_pins
+    exit 0
+fi
+
+set_channel "$CHANNEL"
+
+if [[ "$VERIFY_ONLY" == 1 ]]; then
+    resolve_dest "$CHANNEL"
+    verify_only || exit 3
+    exit 0
+fi
+
+if [[ "$DIST_ONLY" == 1 && "$CHANNEL" == "local" ]]; then
+    die "--dist-only never touches models/svg, which IS the local channel's destination (use it with --channel ref|oracle)"
+fi
+
+resolve_dest "$CHANNEL"
+case "$CHANNEL" in
+    local)  install_local ;;
+    ref|oracle) fetch ;;
+esac
