@@ -59,7 +59,7 @@ value is not**. Re-measure the value for your model.
   corpus, margin against a live baseline arm, and never a ship rule that compares against
   a frozen number. Measure the jitter for your model before you set the margin.
 - **Throughput projections are optimistic.** The plan's ~90–110 t/s measured ~55 t/s,
-  and prompt evaluation on the big view was ~24 s per image — which changes the worst
+  and prompt evaluation on the big view was ~20–24 s per image — which changes the worst
   case from "annoying" to "a 20-minute stall", and therefore the timeout, the
   deadline-in-the-harness, and the default `max_tokens`.
 

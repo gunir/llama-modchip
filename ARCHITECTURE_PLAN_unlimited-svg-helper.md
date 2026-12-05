@@ -454,11 +454,12 @@ None that block execution. Deferred **by explicit owner decision**, recorded so 
 ## 12. Execution record (branch `unlimited-svg`, c89002f..HEAD)
 
 All 15 steps landed, one commit per phase (`git log --oneline c89002f..HEAD`). The
-gate returned **`SHIP_LOCAL`**: V_A (ours, 2048 single view, 0 tiles) mean
-`iou_ink` **0.7952** vs V_B (markldn on pristine b12604, 1024 + up to 9 tiles)
-**0.6142**, margin +0.181 against the 0.02 the rule asks for; Tier-1 clean for every
-arm; per-arm `image_size`/`tiles` read from each arm's own server log
-(`benchmarks/results/unlimited_svg_preproc_gate_v1.json`).
+first published gate (v1, 6 images × 1 sample) returned **`SHIP_LOCAL`**: V_A
+(ours, 2048 single view, 0 tiles) mean `iou_ink` **0.7952** vs V_B (markldn on
+pristine b12604, 1024 + up to 9 tiles) **0.6142**, margin +0.181 against the 0.02
+the rule asks for; Tier-1 clean for every arm; per-arm `image_size`/`tiles` read
+from each arm's own server log (`benchmarks/results/unlimited_svg_preproc_gate_v1.json`).
+**Superseded as the gate record by the v2 gate at the end of this section.**
 Plan decision 14 was settled by measurement: the vendor form (`passthrough`,
 i.e. the literal `<image> SVG:`) beats the deepseek-sft wrapping 0.795 vs 0.587,
 so the template the manifest pins is the one that ships.
@@ -472,7 +473,7 @@ so the template the manifest pins is the one that ships.
 | 3 | N10 argv `--mlock`, `--n-prompts`, `--batch-id` | None of these exist at b12604: it is **`-lm mlock`** (`common/arg.cpp:2666`), and `--n-prompts`/`--batch-id` are absent from the parser entirely. `ulimit -l` is 8 MiB here, so the kernel refuses the actual mlock (logged); the non-mmap load mode the gate's arithmetic assumes is still selected. |
 | 4 | `MIN_FREE_GIB_DEFAULT` ≈ 8.0 | Warm+busy **22.9 GiB** → gate **26.0**, because the 2048 mtmd CPU graph is **18868 MiB** (vs 1213 MiB at 1024 — the direct RAM price of the vendor-faithful view). The graph lands at *request* time, so a second gate (18.5 GiB) runs before the first POST. **Superseded by the f16-mask correction below: the graph is 6436 MiB and the gates are 13.0 / 7.0 on the `017c3a785` pin.** |
 | 5 | V_A = sft, V_A2 = passthrough (§6.2) | Inverted: `modeling_unlimitedsvg.py:741` calls `format_messages(..., sft_format='plain')`, so `passthrough` **is** the vendor prompt (with a prepended BOS id 0 at `:882`). The plan's names were kept; the contents were corrected in the harness and in `decision.rule`. |
-| 6 | ~90–110 t/s | **~55 t/s** decode at 4 pinned threads (48.8–60.6 per image); prompt evaluation on the 2048 view is ~24 s. A 30 K-token loop is a ~20-minute stall, hence the bench's per-image deadline and `TIMEOUT_S_DEFAULT=900`. |
+| 6 | ~90–110 t/s | **~55 t/s** decode at 4 pinned threads (48.8–60.6 per image; v2 gate arm means 49.3–54.4); prompt evaluation on the 2048 view ~20 s (20.0 s in the v2 gate; ~24 s in the first v1 run). A 30 K-token loop is a ~20-minute stall, hence the bench's per-image deadline and `TIMEOUT_S_DEFAULT=900`. |
 | 7 | `general.source_repo`/`source_rev`, `tokenizer.ggml.added_tokens`/`byte_scores`, `*.add_token_sep` | Not GGUF keys at this sha. Real spellings used: `general.source.huggingface.repository`, `general.version`, `general.url`, `general.source.url`, `tokenizer.ggml.add_sep_token`, `tokenizer.ggml.padding_token_id`. `deepseek2-ocr.rope.dimension_count = 0` and `clip.vision.feed_forward_length = 64` (heads×4 convention) match the one working third-party GGUF. |
 | 8 | `aspect_err_ink` is "the primary discriminator" | True only after two `content_bbox` bugs were fixed: the vendor opens every document with a **full-canvas white path** (so the content box was the canvas, and all three arms scored identical values to 15 digits), and arcs were boxed by **endpoints only** (the donut's two 180° arcs share an x, so a circle measured 20 px wide and V_A nearly lost the gate to a parser bug). |
 | 9 | §8's row "inert `repeat_penalty`/`dry_multiplier` in `SAMPLING`" | The shipped request body carries exactly `{top_k, top_p, min_p}`; the inert fields were never added. The server-side chain is asserted from the log, as the plan wanted. |
@@ -518,3 +519,38 @@ rounded up, which also keeps it a usable "graph already resident" test between
 5.20 and 11.23 GiB). Nothing about the old figures was padding — halve the graph,
 half the floor; `v1` is archived at `patches/archive/` and the tests now re-derive
 both floors from the raw measured kB.
+
+**v2 gate (the definitive published quality-gate record, this branch):** the §6.3
+rule was rewritten to be *paired* (per-image median over fresh-server-session
+repeats, deltas over the images clean in both arms), *noise-aware* (one-sided
+bootstrap over images + the within-arm repeat swing reported next to every
+delta) and *baseline-flexible* (block on the best non-shipping arm actually
+run). The run: **14 deterministic images** (`corpus2` — the six published,
+byte-identical, plus the eight expansion images) × **3 repeats** × 3 arms =
+126 generations at temp 0: V_A (shipping artefact, engine pin `017c3a785`/b12981
++ the 3-hunk `unlimited-svg-mtmd-v2.patch` incl. the f16 rel-pos mask → 6436
+MiB graph) vs **V_U** (upstream's shipped Q8_0 preset: their GGUFs, sha-verified
+against their published `SHA256SUMS.txt`, on the portable engine build upstream
+releases, `--jinja`, 1024 overview + up to 32 tiles) and **V_UM** (their default
+MaxQ preset). Fairness: all 14 `prepared_sha256` rasters byte-identical across
+arms; Tier-1 clean 42/42 every arm; no rows excluded. Result: paired mean
+`iou_ink` **+0.0581 vs V_U** (11/14 wins, bootstrap p = **0.058**, CI
+[−0.016, +0.128]) and +0.0710 vs V_UM (p = 0.064); aspect guard vs V_U held
+(−0.0223). **Verdict `FALLBACK_REF` (exit 10): NOT RESOLVED at 14 images** —
+the 2-repeat stage of the same corpus said `SHIP_LOCAL` (p = 0.0317, archived
+at commit `32acf55`) and the third repeat moved the bootstrap back across the
+boundary; the direction is consistent in every state, the significance sits on
+the 0.05 line, and the `paper_promotion` clause (≥ 0.05) is met only at that
+same borderline number, so M9 promotion is *not* taken while the verdict is
+`FALLBACK_REF`. Where the margin lives: `barchart` +0.20, `icon_ring` +0.26,
+`wordmark_large` +0.30; where it leaks: the coarse pixel-art images lose
+(`pixel_icon_64` −0.21, `pixelated_icon` −0.18 vs both upstream presets — the
+resample-probe asymmetry of §7-deviation-3 stands at the bicubic default).
+`wordmark`'s 0.7612 aspect error is now explained: all arms trace it as a
+`<text>` element, `content_bbox` falls back to the square canvas, and
+|1 − 4.188|/4.188 = 0.7612 identically for every arm and repeat. Cost: our
+1060-prompt-token single view vs upstream's 1916, same ~20 s prompt eval,
++2.2 GiB peak RSS (11.59 vs 9.42 GiB gate-run `VmHWM`). Data:
+`benchmarks/results/unlimited_svg_preproc_gate_v2.json` +
+`benchmarks/QUALITY_GATE_UNLIMITED_SVG.md`. Next lever: more corpus *images*,
+not more repeats.

@@ -284,7 +284,7 @@ compares them against `/proc/meminfo`, which is kB-based:
 | :--- | :--- | :--- |
 | Model + KV resident (`-lm mlock`) | ~5.2 GiB | VmRSS right after the load: 3.0 GiB Q8_0 model + ~1 GiB KV @ 32 K `q8_0` + engine |
 | First image request → mtmd compute buffer | **+6.3 GiB** | the 2048 px CPU graph is **6436.22 MiB** with hunk 3 (`mtmd_context: CPU compute buffer size`); 1213.02 MiB at the unpatched 1024 view, and **18868.22 MiB** for the same 2048 view when the rel-pos mask was still f32 |
-| Measured peak (VmRSS == VmHWM) | **11.23 GiB** | 11,779,188 kB, reached on the first image and held to the end of the trace |
+| Measured peak (VmRSS == VmHWM) | **11.23 GiB** | 11,779,188 kB, reached on the first image and held to the end of the trace; re-sampled across the 42-generation v2 gate run (3 s `/proc` polling), the shipping arm's worst-session `VmHWM` was **12,155,224 kB = 11.59 GiB** — same footprint, page-cache/mmap churn on top; the 13.0 GiB floor still clears it with ~1.4 GiB (~12 %) slack |
 | Generation slack | ~1.8 GiB | thread stacks, 30 K-token buffers, page-cache churn |
 
 Below the floor the helper **refuses** (exit 75) with the reclaim command printed,
@@ -346,14 +346,15 @@ every later correct start.
 
 ### Measured throughput (corrects the plan's 90 t/s projection)
 
-On the 8C Zen 5 host at 4 pinned threads: **~55 t/s decode** (arm means
-53.7–57.5; per-image 48.8–60.6 across the gate run), prompt evaluation (image
-encode + the 1057-token prefix) **~24–25 s** on the 2048 arms (13.3 s on the
-1024 `ref` arm — the price of the vendor-faithful view), so a corpus image costs
-**~27–45 s wall**. The plan's ~90 t/s was optimistic: at
-55 t/s a full 30 K-token loop is a **~20-minute stall**, which is why the bake-off
-enforces a per-image deadline and the helper's `TIMEOUT_S_DEFAULT = 900` is a
-budget, not an expectation.
+On the 8C Zen 5 host at 4 pinned threads, measured across the 126-generation
+v2 gate (§9): **~49–54 t/s decode** (arm means 49.3–54.4; per-image
+48.8–58.7 on the shipping arm), prompt evaluation (image encode + the
+1057-token prefix, or ~1.9 k vision tokens on the upstream tile path)
+**~20–21 s on every arm** (V_A 20.0 s, V_U 20.2 s, V_UM 21.1 s), so a corpus
+image costs **~32–34 s wall** on average (per-image 21.9–91.7 s across arms).
+The plan's ~90 t/s was optimistic: at ~55 t/s a full 30 K-token loop is a
+**~20-minute stall**, which is why the bake-off enforces a per-image deadline
+and the helper's `TIMEOUT_S_DEFAULT = 900` is a budget, not an expectation.
 
 ### Media marker
 
@@ -463,8 +464,8 @@ opt-in, so the shipped default path is the vendor's, byte for byte):
 
 ## 8. Using it as an agent (token economy)
 
-A trace is **102–1515 tokens** of raw SVG text (gate-run range; per-image counts
-in the gate doc). The
+A trace is **100–3006 tokens** of raw SVG text (v2 gate range, all arms;
+103–2001 on the shipping arm; per-image counts in the gate doc). The
 agent should never pay that twice: the helper writes the file and returns a
 **structural digest, never the SVG body** — the agent then *edits* the file at
 `result.path` instead of re-reading it whole. `digest` = root tag, element
@@ -503,51 +504,150 @@ and the digest names the last closed element.
 
 ## 9. Measured results (the bake-off gate)
 
-The gate was run on the 8C/16T Zen 5 host with the three planned arms
-(`V_C` is conditional and was not triggered), 6 deterministic corpus images,
-`mode=icon` greedy, `max_tokens=30000`, per-image deadline 1500 s, Tier-2
-renderer resolved as **`rsvg-convert`**. Full per-image tables live in
-[`benchmarks/QUALITY_GATE_UNLIMITED_SVG.md`](../benchmarks/QUALITY_GATE_UNLIMITED_SVG.md),
-generated from [`benchmarks/results/unlimited_svg_preproc_gate_v1.json`](../benchmarks/results/unlimited_svg_preproc_gate_v1.json)
-(`generated_at 2026-12-04T20:47:25Z`); the numbers below are that JSON's
-`means`/`decision`, key-for-key.
+**The definitive record is the v2 gate**: `benchmarks/results/unlimited_svg_preproc_gate_v2.json`, generated from `scripts/bench_unlimited_svg.py` on the 8C/16T Zen 5 host with **14 deterministic corpus images** (`corpus2`: the six published images, byte-identical, plus `pixel_icon_16/32/64`, `wordmark_small/large`, `barchart_dense`, `thin_strokes`, `document_layout`), **3 fresh-server-session repeats per arm** (14 × 3 × 3 = **126 generations**), `mode=icon`, `temp 0`, `max_tokens 30000`, per-image deadline 900 s, Tier-2 renderer `rsvg-convert`, paired/median rule (§6.3 as rewritten). The arms are the shipping artefact **V_A** and upstream's two shipped presets **V_U**/`V_UM` (their Q8_0 and their default MaxQ, on the engine build upstream actually releases, `--jinja`, hash-verified against upstream's published `SHA256SUMS.txt`); the fairness assertion is in the JSON notes: all 14 `prepared_sha256` digests are byte-equal across all three arms. `V_B`/`V_C` (the markldn reference channel) were not re-run; the original 6-image/1-sample `v1` gate that measured them is kept below as history.
 
-### Arms (log-derived provenance + sha pins)
+### Arms (log-derived provenance + sha pins, from the v2 JSON)
 
 | Arm | binary (`sha256[:12]`) | weights (`sha256[:12]`) | template | port | provenance from the arm's own server log |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **V_A** (ships) | `llama-server-modchip-svg` `a3e8b816fe28` | local Q8_0 `f041a4199cf4` + 2048 mmproj `e4864acef2c7` | `passthrough` | 8790 | `load_hparams: image_size:  2048`, **no `preproc_tiles:` line → tiles 0** |
-| **V_A2** | same `a3e8b816fe28` | sft-converted Q8_0 `89cd597b5328` + same mmproj `e4864acef2c7` | `sft` | 8791 | same: `image_size: 2048`, tiles 0 |
-| **V_B** (ref) | `llama-server-baseline` `3b4e4b58339a` | markldn Q8_0 `e35778a7dd13` + markldn mmproj `e227ad3627b1` | `passthrough` | 8792 | `image_size: 1024` **and** `preproc_tiles:  2 - 9` → the F12/F14 degraded path |
+| **V_A** (ships) | `llama-server-modchip-svg` `4e8c28d7700e` | local Q8_0 `de96fc744bad` + 2048 mmproj `e4864acef2c7` (manifest: **ok**, 2/2 pins matched) | baked `vendor` template, no `--jinja` | 8790 | `load_hparams: image_size:  2048`, **no `preproc_tiles:` line → tiles 0** |
+| **V_U** | `llama-server-modchip-v33-portable` `e859d714b405` | upstream Q8_0 `40aea257868f` + upstream mmproj `082dc073ece4` | `jinja` (GGUF template re-rendered from `/slots`: `'<｜begin▁of▁sentence｜>\n SVG:'` — the vendor literal) | 8794 | `image_size: 1024` **and** `preproc_tiles:  2 - 32` |
+| **V_UM** | same `e859d714b405` | upstream MaxQ `282a9b9baa0b` + same upstream mmproj `082dc073ece4` | `jinja` (same rendered prompt) | 8795 | `image_size: 1024`, `preproc_tiles:  2 - 32` |
 
-### Means across the 6-image corpus
+### Means across the 14-image corpus (42 rows per arm)
 
-| Arm | `valid_xml` / `truncated` / `n_image_elems` | mean `aspect_err_ink` | mean `iou_ink` | mean `mae_luma` | decode t/s | prompt s | wall s | mean tokens |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **V_A** | 6 / 0 / 0 | **0.1369** | **0.7952** | **0.0480** | 55.30 | 24.59 | 34.61 | 536.3 |
-| V_A2 | 6 / 0 / 0 | 0.1501 | 0.5871 | 0.0855 | 57.50 | 24.06 | 34.42 | 572.2 |
-| V_B | 6 / 0 / 0 | 0.1484 | 0.6142 | 0.0851 | 53.67 | 13.26 | 24.32 | 561.7 |
+| Arm | `valid_xml` / `truncated` / `n_image_elems` | mean `aspect_err_ink` | mean `iou_ink` | mean `mae_luma` | decode t/s | prompt tok | prompt s | wall s | mean tokens |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **V_A** | 42 / 0 / 0 | 0.2396 | **0.7044** | **0.0565** | 54.4 | 1060.1 | 20.00 | 32.3 | 631.7 |
+| V_U | 42 / 0 / 0 | 0.2486 | 0.6408 | 0.0656 | 49.3 | 1916.1 | 20.16 | 33.6 | 621.7 |
+| V_UM | 42 / 0 / 0 | 0.2207 | 0.6224 | 0.0746 | 52.0 | 1916.1 | 21.12 | 33.2 | 589.7 |
 
-**Verdict: `SHIP_LOCAL`** (exit 0, `passed: true`, winner **V_A**):
-*“all Tier-1 conditions hold for V_A; mean iou_ink 0.7952 >= mean iou_ink(V_B)
-0.6142 + 0.02”*. The §6.3 rule the harness evaluated, from the JSON's
-`decision.rule`: ship the winning local arm iff, across the corpus,
-`valid_xml == all` AND `truncated == 0` AND `n_image_elems == 0` AND mean
-`aspect_err_ink <= mean aspect_err_ink(V_B)` AND the §6.5 log check reports
-`image_size=2048 tiles=0` for the shipping arm AND (renderer resolved) mean
-`iou_ink >= mean iou_ink(V_B) + 0.02` AND (V_C ran) `iou_ink >= iou_ink(V_C) − 0.01`;
-failing only the Tier-2 margin ⇒ `FALLBACK_REF` (a legitimate passing outcome);
-Tier-1 failure, `tiles != 0`, or `V_C != V_B` ⇒ `ABORT_CONVERTER`; renderer-less
-⇒ `TIE_TIER1_ONLY` with the 2× `aspect_err_ink` clause. The same rule text
-carries the **label correction vs the plan's arm table**: the vendor prompt is
-the literal `"<image> SVG:"` (`modeling_unlimitedsvg.py:741` uses
+Tier-1 is clean for every arm on every repeat (42/42 `valid_xml`, 0 truncated,
+0 `<image>` elements), and no row was excluded from the pairing: **all 14 images
+paired against both baselines** (`rows_excluded: []`).
+
+### Verdict: `FALLBACK_REF` (exit 10, `passed: true`, winner `V_A`) — NOT RESOLVED at 14 images
+
+The §6.3 rule blocked on the **best** baseline actually run (`V_U`, quant-matched
+upstream Q8_0):
+
+| paired `iou_ink` (median over 3 repeats) | mean Δ | wins | bootstrap p (1-sided) | 95% CI | verdict clause |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| V_A vs **V_U** | **+0.0581** | 11/14 | **0.058** | [−0.0161, +0.1283] | Δ > 0 ✓, Δ ≥ 0.02 ✓, **p < 0.05 ✗** |
+| V_A vs **V_UM** | +0.0710 | 11/14 | 0.064 | [−0.0212, +0.1681] | same: fails only the bootstrap |
+
+The paired `aspect_err_ink` guard (blocking, vs the best baseline V_U) **held**:
+mean paired Δ **−0.0223** (ours better on average). Against `V_UM` it is
++0.0115 — reported, not blocking, because the rule blocks on the best baseline
+and MaxQ is not it. Noise quant (within-arm repeat spread of `iou_ink`, worst
+image): **V_A 0.2946**, V_U 0.3551, V_UM 0.3648 — a per-image delta inside that
+band is not evidence, which is why the paired bootstrap, not the per-image
+table, decides.
+
+**Sensitivity of the verdict (the honest headline).** The *same* 14 images gave
+`SHIP_LOCAL` at 2 repeats × all arms (mean Δ +0.0607, p = 0.0317; archived at
+commit `32acf55`), `FALLBACK_REF` after a third repeat for V_A/V_UM only
+(+0.0537, p = 0.067 — asymmetric medians), and `FALLBACK_REF` at the symmetric
+3×3 state above (+0.0581, p = 0.058). The direction is stable (Δ > 0, 11/14
+image wins, guard held, in every state); the significance sits exactly on the
+0.05 boundary and flips with single samples. Per the rule, **OURS vs upstream
+Q8 is NOT RESOLVED at 14 images** — and vs upstream MaxQ neither (+0.0710 is
+the largest margin but its bootstrap is weaker, p = 0.064). The rule's answer
+is `FALLBACK_REF`, *a legitimate passing outcome*: the vendor-faithful 2048
+single view is not yet *statistically* shown to beat upstream's shipped preset
+at this image count, even though it leads on every summary the old gate
+reported. `paper_promotion: true` is set mechanically (mean Δ +0.058 ≥ 0.05)
+— that clause is met only at the same borderline number, so **M9 paper
+promotion is NOT taken** while the ship verdict is `FALLBACK_REF`; what the
+run asks for is *more images*, not more repeats.
+
+### Where the win comes from (per-image medians, 3 repeats)
+
+| image | `iou_ink` V_A | V_U | V_UM | Δ vs V_U | `aspect_err_ink` V_A | V_U | V_UM |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| barchart | 0.9782 | 0.7766 | 0.8075 | **+0.2016** | 0.0025 | 0.0038 | 0.0051 |
+| barchart_dense | 0.9800 | 0.8920 | 0.8612 | +0.0880 | 0.0000 | 0.0024 | 0.0049 |
+| document_layout | 0.5989 | 0.5718 | 0.5827 | +0.0271 | 1.2334 | 1.3941 | 0.8789 |
+| geometric_logo | 0.8882 | 0.8678 | 0.8228 | +0.0204 | 0.0186 | 0.0262 | 0.0366 |
+| icon_ring | 0.8101 | 0.5502 | 0.5684 | **+0.2599** | 0.0000 | 0.0897 | 0.0987 |
+| nested_shapes | 0.8480 | 0.7459 | 0.7603 | +0.1020 | 0.0434 | 0.0335 | 0.0121 |
+| pixel_icon_16 | 0.8867 | 0.8249 | 0.8838 | +0.0618 | 0.0333 | 0.0333 | 0.0000 |
+| pixel_icon_32 | 0.8806 | 0.9342 | 0.8333 | −0.0536 | 0.0000 | 0.0714 | 0.0312 |
+| pixel_icon_64 | 0.5263 | 0.7391 | 0.7115 | **−0.2128** | 0.0909 | 0.0000 | 0.0833 |
+| pixelated_icon | 0.6572 | 0.8339 | 0.9244 | **−0.1768** | 0.0039 | 0.0000 | 0.0312 |
+| thin_strokes | 0.1415 | 0.0410 | 0.0620 | +0.1004 | 0.0093 | 0.0593 | 0.0316 |
+| wordmark | 0.3049 | 0.3027 | 0.3081 | +0.0022 | 0.7612 | 0.7612 | 0.7612 |
+| wordmark_large | 0.9396 | 0.6398 | 0.3930 | **+0.2998** | 0.0057 | 0.0402 | 0.0664 |
+| wordmark_small | 0.3615 | 0.2688 | 0.2883 | +0.0927 | 0.9004 | 0.9004 | 0.9004 |
+
+The mean margin is carried by `barchart`, `icon_ring`, `wordmark_large` and
+`nested_shapes` (+0.10 … +0.30) and is dragged down almost entirely by the
+coarse pixel-art images: **`pixel_icon_64` (−0.21) and `pixelated_icon`
+(−0.18) lose to both upstream presets** — the same asymmetry the resample
+probe saw (§7 deviation 3: `auto` helping `pixelated_icon`, hurting
+`pixel_icon_64`); at the shipped bicubic default the single view now *loses*
+these two images, which is exactly the kind of per-image trade a mean used to
+hide. Text is no longer the weak case it was: `wordmark_large` is our biggest
+single win (+0.30 vs V_U, +0.55 vs V_UM — MaxQ collapses to a `<text>` trace
+on 2 of 3 samples there).
+
+**`wordmark`'s 0.7612 is explained — it is a metric artefact, not a model
+failure.** For `wordmark` and `wordmark_small` *every arm on every repeat*
+traces the word as a `<text>` element (correctly: `data-ocr="vector"`) instead
+of letter paths. `svg_toolkit.content_bbox` counts geometry, drops the
+full-canvas background path (≥ 99.5 % rule), and with no geometry left falls
+back to the **square canvas** — so `aspect_err_ink = |1 − 4.188|/4.188 =
+0.7612` for `wordmark` (corpus ink aspect 4.188) and `|1 −
+10.043|/10.043 = 0.9004` for `wordmark_small` (verified: the function returns
+`(0, 0, 1024, 1024)` for the stored traces). Identical across arms and repeats
+(spread 0.0) by construction. The low `iou_ink` on those two images *is* real:
+`rsvg-convert` renders the text at its natural aspect (~1) while the corpus
+ink is stretched to 4.2:1 / 10:1.
+
+### Cost (means over the 42 rows per arm; peak RSS from `/proc/<pid>/status` `VmHWM` sampled at 3 s across the whole gate)
+
+| Arm | prompt tok | prompt eval s | decode t/s | wall s | gen tok | peak VmHWM |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| V_A | 1060.1 | 20.00 | 54.4 | 32.3 | 631.7 | **12,155,224 kB = 11.59 GiB** |
+| V_U | 1916.1 | 20.16 | 49.3 | 33.6 | 621.7 | 9,876,328 kB = 9.42 GiB |
+| V_UM | 1916.1 | 21.12 | 52.0 | 33.2 | 589.7 | 9,134,464 kB = 8.71 GiB |
+
+Our 2048 single view sends ~0.86 k fewer vision prompt tokens than upstream's
+1024-overview-plus-tiles path (1060 vs 1916) for the same ~20 s prompt eval,
+and costs ~2.2 GiB more peak RSS (11.59 vs 9.42) — the price of the
+vendor-faithful view is now mostly the 6436 MiB graph, not prompt bytes.
+
+### History: the original 6-image gate (`v1`, superseded as the gate record)
+
+The first published gate (`unlimited_svg_preproc_gate_v1.json`,
+`generated_at 2026-12-04T20:47:25Z`) ran 6 corpus images × 1 sample against
+the markldn `V_B` reference with the pre-rewrite unpaired rule. Its numbers —
+mean `iou_ink` **0.7952** (V_A) vs **0.6142** (V_B), margin +0.181,
+`SHIP_LOCAL` — are **superseded**: the same command re-run flipped the verdict
+(a 6-image mean is noise at temp 0, see the repeat-swing table above), which is
+what forced the paired/median/best-baseline rewrite. Its `V_B`/`V_C` arms were
+not re-run in `v2`. The v1 arms and means, for provenance:
+
+| Arm | binary (`sha256[:12]`) | weights | template | port | provenance |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| V_A (then: no baked template) | `llama-server-modchip-svg` `a3e8b816fe28` | local Q8_0 `f041a4199cf4` + 2048 mmproj `e4864acef2c7` | `passthrough` | 8790 | `image_size: 2048`, tiles 0 |
+| V_A2 | same | sft Q8_0 `89cd597b5328` + same mmproj | `sft` | 8791 | `image_size: 2048`, tiles 0 |
+| V_B (ref) | `llama-server-baseline` `3b4e4b58339a` | markldn Q8_0 `e35778a7dd13` + mmproj `e227ad3627b1` | `passthrough` | 8792 | `image_size: 1024`, `preproc_tiles: 2 - 9` |
+
+| Arm (v1) | aspect_err | iou | mae | decode t/s | prompt s | wall s | tokens |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| V_A | 0.1369 | 0.7952 | 0.0480 | 55.30 | 24.59 | 34.61 | 536.3 |
+| V_A2 | 0.1501 | 0.5871 | 0.0855 | 57.50 | 24.06 | 34.42 | 572.2 |
+| V_B | 0.1484 | 0.6142 | 0.0851 | 53.67 | 13.26 | 24.32 | 561.7 |
+
+The v1 `decision.rule` text (unpaired mean, literal `V_B`) and the
+**label correction** it carries stay valid as history: the vendor prompt is the
+literal `"<image> SVG:"` (`modeling_unlimitedsvg.py:741` uses
 `sft_format='plain'`), which *is* what the `passthrough` template writes — so
-**V_A = passthrough = the shipping artefact and V_A2 = `--template sft` = the
-hypothesis arm** (the plan's §6.2 table has these two swapped; the names are kept).
-`paper_promotion: true` — the `iou_ink` margin **0.1810** clears the ≥ 0.05
-promotion clause (see §11).
+**V_A = the shipping artefact and V_A2 = `--template sft` = the hypothesis
+arm** (the plan's §6.2 table has these two swapped; the names are kept).
 
-**Template result (V_A vs V_A2, decision 14 settled by measurement):** identical
+**Template result (v1 gate; V_A vs V_A2, decision 14 settled by measurement):** identical
 Tier-1 behaviour, but the SFT-wrapped model's mean `iou_ink` is **0.5871** vs the
 passthrough model's **0.7952** (and `mae_luma` 0.0855 vs 0.0480) — the
 `<|User|>…<|Assistant|>` wrapping *degrades* traces, consistent with the vendor
@@ -588,15 +688,18 @@ the **fixed** metric (commit *“the content box must be the trace, not the canv
 ### Reproduce
 
 ```
-WORKSPACE_DIR=<workspace> MODCHIP_SVG_DIST=<dist> python3 scripts/bench_unlimited_svg.py --variants V_A,V_A2,V_B --corpus ${MODCHIP_SVG_DIST}/bench/corpus --max-tokens 30000 --image-deadline 1500 --mode icon --temp 0
+SVG_BENCH_BIN_V33=<workspace>/bin/llama-server-modchip-v33-portable WORKSPACE_DIR=<workspace> MODCHIP_SVG_DIST=<dist> python3 scripts/bench_unlimited_svg.py --variants V_A,V_U,V_UM --corpus ${MODCHIP_SVG_DIST}/bench/corpus2 --repeats 3 --max-tokens 30000 --image-deadline 900 --mode icon --temp 0 --out benchmarks/results/unlimited_svg_preproc_gate_v2.json --md benchmarks/QUALITY_GATE_UNLIMITED_SVG.md
 ```
 
-(The command is the JSON's `reproduce` field verbatim; `<workspace>`/`<dist>`
+(The command is the v2 JSON's `reproduce` field verbatim; `<workspace>`/`<dist>`
 are placeholders for the OPSEC-safe substitution of `${WORKSPACE_DIR}` /
-`${MODCHIP_SVG_DIST}`.) Per-image means are stable to the displayed digits only
-across the same weights; greedy `temp=0` on CPU is not bit-reproducible token
-output, which is why the gate ships as a *margin rule against V_B*, not against
-frozen numbers.
+`${MODCHIP_SVG_DIST}`; `SVG_BENCH_BIN_V33` pins the upstream arms to the
+portable engine build their recorded sha identifies.) Per-image means are
+stable to the displayed digits only across the same weights; greedy `temp=0` on
+CPU is not bit-reproducible token output — measured within-arm repeat spread up
+to 0.29 `iou_ink` on a single image — which is why the gate is a *paired
+margin rule against the best baseline actually run*, decided by a bootstrap
+over images, not against frozen numbers.
 
 ---
 

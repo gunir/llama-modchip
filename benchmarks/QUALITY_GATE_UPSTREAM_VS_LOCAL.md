@@ -57,6 +57,6 @@ Both sides ran the engine **upstream actually ships** (`017c3a785`/b12981, porta
 
 ## Unresolved
 
-- OURS vs upstream Q8 needs more *images*, not more repeats: the image-level bootstrap CI crosses zero at 6 images while repeat noise is already averaged out.
-- `wordmark` scores ~0.31 iou and 0.7612 aspect_err for **every** arm - a corpus or metric artefact, or a shared model failure. Unexplained.
+- OURS vs upstream Q8 needs more *images*, not more repeats: the image-level bootstrap CI crosses zero at 6 images while repeat noise is already averaged out. **(Update, v2 gate: 14 images × 3 fresh-session repeats now in [`QUALITY_GATE_UNLIMITED_SVG.md`](QUALITY_GATE_UNLIMITED_SVG.md) - the paired mean delta holds at +0.058 (11/14 image wins) but p = 0.058, still on the boundary: direction consistent, significance still not resolved; more corpus images remain the ask.)**
+- `wordmark` scores ~0.31 iou and 0.7612 aspect_err for **every** arm - a corpus or metric artefact, or a shared model failure. Unexplained. **(Explained by the v2 gate: every arm traces `wordmark`/`wordmark_small` as a `<text>` element; `content_bbox` has no geometry to box and falls back to the square canvas, so the metric reports |1−4.188|/4.188 = 0.7612 (and |1−10.043|/10.043 = 0.9004) identically for all arms. The low iou is real - rendered text keeps its natural ~1 aspect while the corpus ink is stretched 4.2:1 / 10:1.)**
 - intermediate view sizes (1280/1536/1792) measured much worse than both 1024 and 2048 (mean iou ~0.30, wordmark exactly 0.0): only the two trained recipes work, so 'a slightly smaller view' is not an escape route for the mask memory.
