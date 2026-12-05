@@ -53,14 +53,14 @@ One unified `llama-modchip v3.3.0` binary (`GLIBC <= 2.30`, static `libstdc++` &
 
 ## Raster → Vector helper (`Unlimited-SVG`)
 
-A locally converted [`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG) tracer (**MIT**, `~0.5 B` active params — a `12 L × 1280` DeepSeek-V2 MoE with `64` routed + `2` shared experts, top-6 — plus a SAM-ViT-B ⊕ CLIP-L-14-224 `DeepEncoder` vision tower) turns PNG/JPEG rasters into editable `<svg>` documents on CPU. It is an **additive helper, not a chat model**: it is absent from the `1-9` model menu above, runs as its own single-flight server on port `:8790` alongside the chat stack, and never enters `resolve_default_model()` or the endpoint scans.
+A locally converted [`baidu/Unlimited-SVG`](https://huggingface.co/baidu/Unlimited-SVG) tracer (**MIT**, `~0.5 B` active params — a `12 L × 1280` DeepSeek-V2 MoE with `64` routed + `2` shared experts, top-6 — plus a SAM-ViT-B ⊕ CLIP-L-14-224 `DeepEncoder` vision tower) turns PNG/JPEG rasters into editable `<svg>` documents on CPU. Upstream ships this model as a **chat preset** — menu entry `10` (`--preset unlimited-svg`, `1024` overview + up to `32` tiles, served through `start`/`chat`/`claude` like any other model; see the `8 GB+` row above and [FAQ Q18](FAQ.md)). This branch **additionally** ships an agent-facing **tracing tool** on top of the same weights: a `2048 px` single-view path that validates each trace and returns a path + digest rather than a conversation. The tool runs as its own single-flight server on port `:8790`, kept out of `modchip`'s chat endpoint port scans so it is never mistaken for a chat model.
 
 ```bash
 ./modchip svg install            # sha-verified local-channel weights → ${WORKSPACE_DIR}/models/svg
 ./modchip svg run icon.png -o icon.svg   # traces on the 2048 px single view; autostarts the helper
 ```
 
-For agents, the same core is an MCP stdio tool — `./modchip svg install` publishes it and `./modchip claude` auto-attaches it; any MCP client can spawn `scripts/mcp_raster_to_svg.py` directly. Every call **returns the output path plus a ≤1.5 KB structural digest, never the SVG body** — the agent edits the written `.svg` file instead of paying thousands of context tokens to re-read it. Details, the two-hunk `llama.cpp` pre-processing patch, and the measured bake-off: [`docs/UNLIMITED_SVG_OPTIMIZATIONS.md`](docs/UNLIMITED_SVG_OPTIMIZATIONS.md).
+For agents, the same core is an MCP stdio tool — `./modchip svg install` publishes it and `./modchip claude` auto-attaches it; any MCP client can spawn `scripts/mcp_raster_to_svg.py` directly. Every call **returns the output path plus a ≤1.5 KB structural digest, never the SVG body** — the agent edits the written `.svg` file instead of paying thousands of context tokens to re-read it. The chat-preset vision recipe (`1024` + tiles) vs. this tool's `2048` single view are measured head-to-head in [`benchmarks/QUALITY_GATE_UPSTREAM_VS_LOCAL.md`](benchmarks/QUALITY_GATE_UPSTREAM_VS_LOCAL.md); details and the two-hunk `llama.cpp` pre-processing patch live in [`docs/UNLIMITED_SVG_OPTIMIZATIONS.md`](docs/UNLIMITED_SVG_OPTIMIZATIONS.md).
 
 ---
 

@@ -36,12 +36,19 @@ Each row: place → what goes there → the one-line proof.
 7. `install.sh` — usage header line **and** the `sed -n '2,Np'` range in one commit
    (`./install.sh -h | tail -1` must still print the `# ====` rule), a `--with-<family>`
    parse case, and a best-effort call to the installer whose failure is a warning, never
-   a failed chat install. *Proof:* `grep -c 'Select model \[1-9' install.sh` == 1.
-8. `scripts/llama_modchip.py` — recognise the new arch so the profiler does not choke,
-   and refuse it in `main()` (**return code**, not `exit()` inside the inspector, or
-   `--audit` dies over the whole fleet). *Proof:* a test that writes a minimal synthetic
-   GGUF header of the new arch — `inspect_gguf` raises nothing, `main()` returns 2, and
-   neither needs a multi-GB artefact.
+   a failed chat install. *Proof:* `grep -c 'Select model \[1-' install.sh` == 1 and
+   the prompt's bound (`1-10` since upstream added the Unlimited-SVG chat preset as
+   entry `10`) is identical before and after the helper's diff — the helper never
+   renumbers it.
+8. `scripts/llama_modchip.py` — recognise the new arch so the profiler does not choke.
+   Keep any refusal out of the inspector (`--audit` dies over the whole fleet if
+   `inspect_gguf` exits) and put it in `main()` **as a return code** — and prefer *no*
+   arch-based refusal at all: if upstream ships the arch as a chat preset, a refusal in
+   our branch fires on legitimately-installed models and must be dropped (that is what
+   happened to the `deepseek2-ocr` refusal when upstream added `--preset unlimited-svg`).
+   *Proof:* a test that writes a minimal synthetic GGUF header of the new arch —
+   `inspect_gguf` raises nothing, and `main()` does what the merged contract promises
+   (profile it, or refuse with the documented code) without a multi-GB artefact.
 9. `scripts/preflight_release_check.py` — a `check_<family>_pins()` called from the
    hash/pinned-rev gate: format-check every pin, and cross-check the manifest's local
    file names against the installer's list so the two cannot drift. Third-party byte
@@ -53,7 +60,9 @@ Each row: place → what goes there → the one-line proof.
     loads it (the gateway builds tool schemas from the client's own array); its purpose
     is documentation, so keep it element-equal to the MCP `inputSchema` **by test**.
 12. `README.md` / `FAQ.md` / `ARCHITECTURE.md` — prose section after the RAM matrix, a
-    FAQ entry for "why isn't this menu entry 10", and the next free
+    FAQ entry for the tool-vs-chat split ("why a menu entry AND a `./modchip <family>`
+    surface?" — it was "why isn't this menu entry 10" until upstream made it entry 10),
+    and the next free
     `### 3.<N>. Optimization <N>` heading. Give the new prose no release-version literal:
     the parity gate checks that README, RELEASE_NOTES, ARCHITECTURE, `install.sh` and
     `modchip` *mention* the current tag, so a version written into helper prose is a
@@ -72,8 +81,8 @@ is a lie waiting to happen; check them together:
 
 1. usage header preset list **and** the `sed -n '2,Np'` range in `-h`.
 2. RAM → `DEFAULT_PRESET` / `DEFAULT_MENU_CHOICE` tiers.
-3. menu text block, the `Select model [1-9` prompt, the `case` arm, and the
-   "1 to 9" error string — the prompt bound is a literal, so N presets means editing it.
+3. menu text block, the `Select model [1-10` prompt, the `case` arm, and the
+   "1 to 10" error string — the prompt bound is a literal, so N presets means editing it.
 4. the preset `case` body: `MODEL_FAMILY/LABEL/REPO/REV/SUBDIR/SHARDS/SIZES/SHA256S`.
    `MODEL_REV` is a 40-hex pin — a branch name fails the pinned-rev gate.
 5. the **stale** `"Valid v3.2.5 presets:"` error list in the unknown-preset branch — a

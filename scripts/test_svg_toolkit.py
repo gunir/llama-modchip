@@ -435,12 +435,50 @@ class SvgCorpusFidelityTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# M2 guard (plan §4.2 M2 / §8 row "Chat inspect_gguf exits on the new arch",
-# finding 14): the chat profiler must RECOGNISE the helper arch without ever
-# refusing inside the inspector, because --audit and the TUI call inspect_gguf
-# directly and a sys.exit in there would kill fleet-wide auditing.
+# M2 guard, post-merge contract (plan §4.2 M2 / finding 14, revised once
+# upstream shipped deepseek2-ocr as a first-class CHAT preset — FAQ
+# Q18/Q19): inspect_gguf() stays a pure inspector (it is called by --audit and
+# the TUI and must never exit), and main() PROFILES the arch like any other
+# chat arch — the old refusal (exit 2) is gone because the same arch string
+# now names a legitimately-installed chat preset.  The ./modchip svg tool
+# path never goes through this profiler at all.
 # ---------------------------------------------------------------------------
 class SvgArchProfilerGuardTest(unittest.TestCase):
+
+    @staticmethod
+    def _svg_profile_info(path: str):
+        """Fully-populated deepseek2-ocr GGUFModelInfo (same field values as
+        upstream's test_unlimited_svg_deepseek2_ocr_launch_profile), so main()
+        can be exercised end-to-end on a header-only synthetic file."""
+        import llama_modchip
+        return llama_modchip.GGUFModelInfo(
+            path=path,
+            filename=os.path.basename(path),
+            file_size_gib=2.22,
+            arch="deepseek2-ocr",
+            name="Unlimited SVG",
+            block_count=12,
+            context_length=32768,
+            embedding_length=1280,
+            head_count=10,
+            attn_layers=12,
+            ssm_layers=0,
+            total_kv_heads=120,
+            key_length=128,
+            value_length=128,
+            kv_bytes_per_tok_fp16=61440,
+            kv_bytes_per_tok_q8q4=61440,
+            expert_count=64,
+            expert_used_count=6,
+            expert_shared_count=2,
+            expert_ffn_length=896,
+            expert_shared_ffn_length=1792,
+            expert_weights_norm=True,
+            expert_weights_scale=1.0,
+            effective_expert_units=8,
+            has_mtp=False,
+            ple_dim=0,
+        )
 
     @staticmethod
     def _write_minimal_svg_gguf(path: str) -> None:
@@ -471,32 +509,63 @@ class SvgArchProfilerGuardTest(unittest.TestCase):
             gguf = os.path.join(tmp, "Unlimited-SVG-Q8_0.gguf")
             self._write_minimal_svg_gguf(gguf)
 
-            # 1. the inspector stays pure: no SystemExit, no exception.
+            # the inspector stays pure: no SystemExit, no exception, and it
+            # recognises the arch (both surfaces depend on that).
             try:
                 info = llama_modchip.inspect_gguf(gguf)
             except SystemExit as exc:  # pragma: no cover - the regression
                 self.fail(f"inspect_gguf() must never sys.exit on the helper arch (finding 14), got SystemExit({exc.code})")
             self.assertEqual(info.arch, "deepseek2-ocr")
-            self.assertTrue(info.is_svg_helper)
-            self.assertIn("deepseek2-ocr", llama_modchip.SVG_ARCHS)
             # arch_summary / profile inputs must not blow up either (--audit path)
             self.assertIsInstance(info.arch_summary, str)
+            # post-merge: there is no arch-based refusal set to consult — the
+            # profiler must not re-grow one (the real launch path is covered
+            # by test_llama_modchip_launch.test_unlimited_svg_deepseek2_ocr_launch_profile).
+            self.assertFalse(
+                hasattr(llama_modchip, "SVG_ARCHS"),
+                "SVG_ARCHS was the pre-upstream refusal marker; deepseek2-ocr is a chat arch now (FAQ Q18) — drop any re-addition or narrow it to our artefact paths",
+            )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
-            # 2. main() refuses the single-model path with exit code 2 + the
-            #    helper message (main() returns the code; __main__ sys.exits it).
-            argv = ["llama_modchip.py", "--model", gguf]
+    def test_main_profiles_svg_arch_instead_of_refusing(self):
+        """main() --model <deepseek2-ocr gguf> --print-cmd returns 0 and emits
+        upstream's flags — the OLD exit-2 refusal must never come back."""
+        from unittest import mock
+        import llama_modchip
+        from test_llama_modchip_launch import _hardware
+
+        tmp = tempfile.mkdtemp(prefix="svg_m2_main_")
+        try:
+            gguf = os.path.join(tmp, "Synchopate-Unlimited-SVG-MaxQ.gguf")
+            self._write_minimal_svg_gguf(gguf)
+            mmproj = os.path.join(tmp, "mmproj-Unlimited-SVG-F16.gguf")
+            open(mmproj, "wb").close()
+
+            # The synthetic GGUF carries only the arch key; inject the real
+            # header fields (and a deterministic 16 GiB host) so the ONLY
+            # thing under test is main()'s arch handling + launch emission.
+            profile_info = self._svg_profile_info(gguf)
             buf_out, buf_err = io.StringIO(), io.StringIO()
             old_argv = sys.argv
             try:
-                sys.argv = argv
-                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                sys.argv = ["llama_modchip.py", "--model", gguf, "--print-cmd"]
+                with mock.patch.object(llama_modchip, "probe_hardware", return_value=_hardware(16.0)), \
+                     mock.patch.object(llama_modchip, "inspect_gguf", return_value=profile_info), \
+                     redirect_stdout(buf_out), redirect_stderr(buf_err):
                     rc = llama_modchip.main()
             finally:
                 sys.argv = old_argv
-            self.assertEqual(rc, 2)
-            self.assertIn("deepseek2-ocr", buf_out.getvalue())
-            self.assertIn("raster\u2192vector helper arch", buf_out.getvalue())
-            self.assertIn("./modchip svg run <image>", buf_out.getvalue())
+            out = buf_out.getvalue()
+            self.assertEqual(rc, 0, f"main() must profile the chat preset, got rc={rc}: {out + buf_err.getvalue()}")
+            self.assertNotIn("Use ./modchip svg run", out)   # the old refusal is gone
+            # upstream's shipped flags for deepseek2-ocr (policy: chat surface wins)
+            self.assertIn("--jinja", out)
+            self.assertIn(f"--mmproj {mmproj}", out)
+            self.assertIn("--flash-attn on", out)
+            self.assertIn("-c 32768", out)
+            self.assertIn("--cache-type-k f16 --cache-type-v f16", out)
+            self.assertNotIn("--reasoning-format", out)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

@@ -20,8 +20,9 @@ rev `b639846504cd82058351bd2db65da17c4a848b6c`) is a **3,336,106,240-parameter,
 vision tower (SAM-ViT-B ⊕ CLIP-L-14-224) that compresses a whole `2048 × 2048`
 raster view into a single image prefix, then emits complete `<svg>` documents.
 
-In this repo it is an **additive, locally built, locally used helper component —
-never a chat-model menu entry**:
+In this repo it is an **additive, locally built, locally used tracing helper** —
+sitting alongside upstream's `--preset unlimited-svg` **chat** tier (menu entry
+`10`, FAQ Q18), which this branch does not modify or shadow:
 
 | Component | File | Role |
 | :--- | :--- | :--- |
@@ -39,12 +40,16 @@ never a chat-model menu entry**:
 | Gate harness | [`scripts/bench_unlimited_svg.py`](../scripts/bench_unlimited_svg.py), [`scripts/svg_corpus.py`](../scripts/svg_corpus.py), [`scripts/svg_fidelity.py`](../scripts/svg_fidelity.py) | the bake-off of §9 |
 | CLI | `cmd_svg` in [`modchip`](../modchip) | `./modchip svg install\|verify\|start\|stop\|status\|run\|digest` |
 
-**What it is *not*:** not preset `10` (the `install.sh` menu `1-9` is untouched),
-not in `resolve_default_model()`, not in `cmd_claude`'s family chain, not in the
-chat endpoint port scans (port `8790` is deliberately absent), not in
+**What the *helper* is *not*:** not upstream's preset `10` (its weights live in
+`${WORKSPACE_DIR}/models/unlimited-svg/`, installed through `install.sh`; the
+helper's local-channel artefacts live in `${WORKSPACE_DIR}/models/svg/` and
+never enter `resolve_default_model()`, `cmd_claude`'s chat family chain, or the
+chat endpoint port scans — port `8790` is deliberately absent), not in
 `release_manifest.json` (nothing it describes was rebuilt — see §11 for what a
-real release must fold in). [`scripts/llama_modchip.py`](../scripts/llama_modchip.py)
-recognises the `deepseek2-ocr` arch only to *refuse* profiling it as a chat model.
+real release must fold in). Since upstream shipped `--preset unlimited-svg`, [`scripts/llama_modchip.py`](../scripts/llama_modchip.py)
+profiles `deepseek2-ocr` as the first-class chat arch it is (FAQ Q18); the
+helper never goes through that profiler — `./modchip svg run` talks to
+[`scripts/start_svg_server.sh`](../scripts/start_svg_server.sh)'s own server directly.
 
 ---
 

@@ -97,8 +97,12 @@ DSV4_FRACTAL_MODEL="${WORKSPACE_DIR}/models/dsv4-fractal/DeepSeek-V4-Flash-0731-
 DSV4_ABLIT_MODEL="${WORKSPACE_DIR}/models/dsv4-abliterated-fractal/DeepSeek-V4-Flash-0731-Abliterated-Fractal-00001-of-00003.gguf"
 FRACTAL_MODEL="${WORKSPACE_DIR}/models/NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64.gguf"
 Q4_MODEL="${WORKSPACE_DIR}/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"
-# Unlimited-SVG raster→vector helper (plan M1(b)): NEVER added to resolve_default_model(),
-# the install.sh menu, cmd_claude's family chain, or the chat endpoint port scans (§2 rule 1).
+# Unlimited-SVG raster→vector helper (plan M1(b)): OUR helper artefacts (this
+# models/svg/ channel, the :8790 server, the llama-server-modchip-svg binary).
+# These vars never enter resolve_default_model(), the install.sh menu, or the
+# chat endpoint port scans.  (Upstream separately ships the model as a
+# CHAT preset — models/unlimited-svg/ above and menu entry 10 — a different
+# artefact set on a different port; the two surfaces do not overlap.)
 SVG_MODEL="${WORKSPACE_DIR}/models/svg/Unlimited-SVG-Q8_0.gguf"
 SVG_MMPROJ="${WORKSPACE_DIR}/models/svg/mmproj-Unlimited-SVG-2048-F16.gguf"
 SVG_BIN_N="${WORKSPACE_DIR}/bin/llama-server-modchip-svg"
@@ -532,7 +536,9 @@ cmd_status() {
         echo -e "${YELLOW}[OFFLINE]${RESET} No active server detected. Run ${BOLD}./modchip start${RESET} to launch."
     fi
     # M1(f): the helper's own line — display only; :8790 is deliberately NOT part of
-    # find_any_active_endpoint()/the chat port scans (§2 rule 1: never a chat model).
+    # find_any_active_endpoint()/the chat port scans (§2 rule 1: the helper
+    # surface is never a chat endpoint — upstream's unlimited-svg CHAT preset
+    # lives on SERVER_PORT as any other model; that is not this line's subject).
     local svg_state="absent"
     if is_port_up "$SVG_PORT"; then
         svg_state="$("${PYTHON:-python3}" "${REPO_ROOT}/scripts/svg_helper.py" status 2>/dev/null | awk '{print $4}' || true)"  # line is: "svg helper :<port> <STATE> …"
@@ -774,8 +780,10 @@ cmd_claude() {
     )
     # M1(g): offer the raster→vector tracer as an MCP server — but ONLY on a
     # machine that really has it installed (helper binary + weights + the run-
-    # time config written by `./modchip svg install`).  The tracer is never a
-    # chat model and never enters the endpoint scans (§2 rule 1); this is the
+    # time config written by `./modchip svg install`).  The tracer SERVER on
+    # :8790 is never a chat route and never enters the endpoint scans (§2 rule
+    # 1; upstream's chat preset is reached through the ordinary chat endpoint
+    # chain, not through this branch); this is the
     # one place it touches the agent, and it is an explicit tool, not a route.
     if [[ -e "$SVG_BIN_N" && -e "$SVG_MODEL" && -f "$MCP_SVG_CONFIG" ]]; then
         extra_flags+=(--mcp-config "$MCP_SVG_CONFIG")   # array append: spaces-safe

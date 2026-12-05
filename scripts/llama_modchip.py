@@ -197,10 +197,6 @@ class GGUFModelInfo:
         return self.arch == "qwen4exp" and ("32gb" in low or self.file_size_gib < 45.0)
 
     @property
-    def is_svg_helper(self) -> bool:
-        return self.arch in SVG_ARCHS
-
-    @property
     def arch_summary(self) -> str:
         if self.arch == "qwen4exp":
             mtp_tag = "+MTP" if self.has_mtp else ""
@@ -234,12 +230,12 @@ def _scalar_or_max_pos_int(raw: Any, default: int = 0) -> int:
     return default
 
 
-# Arch name(s) of the Unlimited-SVG raster→vector helper (plan §4.2 M2, decision 2:
-# we reuse the engine's existing deepseek2-ocr arch rather than adding a new one).
-# This is NOT a chat tier: main() refuses to profile it and redirects to
-# `./modchip svg run <image>`.  inspect_gguf() itself stays a pure inspector
-# (finding 14: it is called by --audit and the TUI and must never exit).
-SVG_ARCHS = {"deepseek2-ocr"}
+# deepseek2-ocr (baidu/Unlimited-SVG) is profiled here as a first-class chat
+# arch (upstream ships it as --preset unlimited-svg; see FAQ Q18).
+# This branch's ./modchip svg tool path never goes through this profiler at
+# all — it talks to scripts/start_svg_server.sh's own server on :8790.  The
+# arch carries no refusal: inspect_gguf() stays a pure inspector (finding 14:
+# it is called by --audit and the TUI and must never exit).
 
 
 def inspect_gguf(path: str) -> GGUFModelInfo:
@@ -1636,9 +1632,6 @@ def main() -> int:
         parser.error("Provide --model /path/to/model.gguf or --audit model1.gguf model2.gguf ...")
 
     info = inspect_gguf(args.model)
-    if info.arch in SVG_ARCHS:
-        print("[!] deepseek2-ocr is the raster→vector helper arch, not a chat model. Use ./modchip svg run <image>")
-        return 2
     prof = compute_modchip_profile(hw, info, swa_override=args.swa)
 
     if args.tui and not args.apply_shm:

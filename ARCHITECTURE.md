@@ -656,6 +656,8 @@ The raster→vector helper (`baidu/Unlimited-SVG`, ~`0.5 B` active MoE + a SAM-V
 
 The bake-off that settled this — three arms, six deterministic corpus images, per-arm log-derived provenance and `sha256` pins — is generated from [`benchmarks/results/unlimited_svg_preproc_gate_v1.json`](benchmarks/results/unlimited_svg_preproc_gate_v1.json) and reported in [`benchmarks/QUALITY_GATE_UNLIMITED_SVG.md`](benchmarks/QUALITY_GATE_UNLIMITED_SVG.md); the full narrative (converter provenance chain, the measured `1057`-token image prefix, the `26 GiB` RAM gate) lives in [`docs/UNLIMITED_SVG_OPTIMIZATIONS.md`](docs/UNLIMITED_SVG_OPTIMIZATIONS.md).
 
+Division of labour (post-upstream `deepseek2-ocr` chat preset): upstream ships this model as chat menu entry `10` (`--preset unlimited-svg`, the `1024` overview + up to `32` tiles, profiled by `scripts/llama_modchip.py` like any other chat arch — FAQ Q18); this section describes the *additional* `2048` single-view **tool** path whose validated output is returned as a path + digest and measured against the chat preset in [`benchmarks/QUALITY_GATE_UPSTREAM_VS_LOCAL.md`](benchmarks/QUALITY_GATE_UPSTREAM_VS_LOCAL.md) (FAQ Q19).
+
 ---
 
 ## 4. Anatomy of a Single Token: Where the Milliseconds Go
