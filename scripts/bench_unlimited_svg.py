@@ -396,8 +396,16 @@ def resolve_files() -> Dict[str, str]:
         # downloaded from upstream's release, sha256-verified against their
         # published SHA256SUMS.txt (upstream/SHA256SUMS.txt on the dist volume);
         # they live OUTSIDE our manifest, so the arms verify by sha, not pin.
+        # Upstream's engine, built the way their release is built.  NOT
+        # "llama-server-modchip-v33": that one is a local -march=znver5 /
+        # GGML_NATIVE=ON build, and install.sh --prebuilt ships the PORTABLE
+        # block (-march=skylake-avx512 -mavx512vbmi -mavx512vnni,
+        # GGML_NATIVE=OFF).  The difference was measured, not assumed: the
+        # native build cost +50% prompt-eval and produced 3/12 SVGs that do not
+        # parse (benchmarks/QUALITY_GATE_UPSTREAM_VS_LOCAL.md).  Measuring an
+        # opponent on a build it does not ship is not a comparison.
         "bin_v33": os.environ.get("SVG_BENCH_BIN_V33")
-        or os.path.join(ws, "bin", "llama-server-modchip-v33"),
+        or os.path.join(ws, "bin", "llama-server-modchip-v33-portable"),
         "model_upstream_q8": os.environ.get("SVG_BENCH_MODEL_UPSTREAM_Q8")
         or os.path.join(dist, "upstream", "Synchopate-Unlimited-SVG-Q8_0.gguf"),
         "model_upstream_maxq": os.environ.get("SVG_BENCH_MODEL_UPSTREAM_MAXQ")
