@@ -836,7 +836,7 @@ class CorpusImage:
 
 def ensure_corpus(dirpath: str, size: int, only: Optional[List[str]],
                   rebuild: bool = False) -> List[CorpusImage]:
-    """§6.1 corpus. An empty (or absent) DIR gets the six deterministic images
+    """§6.1 corpus. An empty (or absent) DIR gets the deterministic images
     from scripts/svg_corpus.py (that module owns the drawing code — never
     duplicated here). A DIR that already holds *.png/*.jpg is used as-is,
     which is how real photos join the gate without code changes."""
@@ -2133,7 +2133,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "as-is when it already holds *.png/*.jpg)")
     ap.add_argument("--corpus-size", type=int, default=512)
     ap.add_argument("--rebuild-corpus", action="store_true",
-                    help="regenerate the six synthetic images even if the "
+                    help="regenerate the synthetic corpus even if the "
                          "corpus dir is non-empty")
     ap.add_argument("--images", default="",
                     help="comma list of image stems to run (default: all)")

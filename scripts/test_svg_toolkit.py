@@ -359,6 +359,11 @@ def _sha256(path) -> str:
 
 @unittest.skipUnless(_HAS_PIL, "PIL required to write/read the corpus PNGs")
 class SvgCorpusFidelityTest(unittest.TestCase):
+    #: the six §6.1 images whose PNG bytes the published gate pins
+    PUBLISHED_GATE_JSON = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "benchmarks", "results", "unlimited_svg_preproc_gate_v1.json")
+
     def test_corpus_determinism(self):
         # N11 acceptance: two runs into two different dirs -> identical file
         # hashes. Fixed smaller size: fast, and exercises the same code path
@@ -368,7 +373,8 @@ class SvgCorpusFidelityTest(unittest.TestCase):
         try:
             corpus_a = svg_corpus.build_corpus(dir_a, size=128)
             corpus_b = svg_corpus.build_corpus(dir_b, size=128)
-            self.assertEqual(len(corpus_a), 6)
+            self.assertEqual(len(corpus_a), len(svg_corpus.CORPUS_NAMES))
+            self.assertEqual(len(svg_corpus.CORPUS_NAMES), 14)
             self.assertEqual(
                 sorted(p.stem for p in corpus_a), sorted(svg_corpus.CORPUS_NAMES)
             )
@@ -387,6 +393,101 @@ class SvgCorpusFidelityTest(unittest.TestCase):
                 self.assertGreater(box[2], box[0])
                 self.assertGreater(box[3], box[1])
                 self.assertGreater(row["aspect"], 0.0)
+        finally:
+            shutil.rmtree(dir_a, ignore_errors=True)
+            shutil.rmtree(dir_b, ignore_errors=True)
+
+    def test_corpus_expansion_names_and_coverage(self):
+        # the expansion set (§6.3 annotation): 8 NEW rows over the classes the
+        # six originals never covered, and the ORIGINAL SIX NAMES still first
+        self.assertEqual(len(svg_corpus.ORIGINAL_CORPUS_NAMES), 6)
+        self.assertEqual(svg_corpus.CORPUS_NAMES[:6], svg_corpus.ORIGINAL_CORPUS_NAMES)
+        new = set(svg_corpus.CORPUS_NAMES) - set(svg_corpus.ORIGINAL_CORPUS_NAMES)
+        self.assertEqual(new, {
+            "pixel_icon_16", "pixel_icon_32", "pixel_icon_64",
+            "wordmark_large", "wordmark_small", "barchart_dense",
+            "thin_strokes", "document_layout"})
+        self.assertEqual(len(svg_corpus.CORPUS_NAMES),
+                         len(set(svg_corpus.CORPUS_NAMES)))  # no duplicates
+        # every generator exists, and only the generators exist
+        self.assertEqual(sorted(svg_corpus._GENERATORS),
+                         sorted(svg_corpus.CORPUS_NAMES))
+
+    @unittest.skipUnless(os.path.isfile(PUBLISHED_GATE_JSON),
+                         "published gate JSON not present")
+    def test_original_six_are_byte_identical_to_the_published_hashes(self):
+        # THE FREEZE: benchmarks/results/unlimited_svg_preproc_gate_v1.json
+        # publishes the six §6.1 sha256s, and the published corpus dir holds
+        # those bytes. Regenerating at DEFAULT_SIZE must reproduce them
+        # exactly, or every number in the published gate becomes unreproducible.
+        with open(self.PUBLISHED_GATE_JSON, "r", encoding="utf-8") as fh:
+            published = {row["name"]: row["sha256"]
+                         for row in json.load(fh)["corpus"]["images"]}
+        self.assertEqual(sorted(published), sorted(svg_corpus.ORIGINAL_CORPUS_NAMES))
+        dir_a = tempfile.mkdtemp(prefix="svg_corpus_pub_")
+        try:
+            man = svg_corpus.manifest(svg_corpus.build_corpus(dir_a))
+            got = {row["name"]: row["sha256"] for row in man}
+            for name, want in published.items():
+                self.assertEqual(got.get(name), want,
+                                 "%s drifted from the published hash" % name)
+        finally:
+            shutil.rmtree(dir_a, ignore_errors=True)
+
+    def test_pixel_art_block_sizes_are_real(self):
+        # "KNOWN block sizes" is a claim about the PNG, not about the code:
+        # every PIXEL_BLOCK_SIZES image must be uniform inside each block x
+        # block cell, and must NOT be uniform at half that block (otherwise
+        # the recorded period is meaningless for the resample probe).
+        dir_a = tempfile.mkdtemp(prefix="svg_corpus_px_")
+        try:
+            paths = {p.stem: p for p in svg_corpus.build_corpus(dir_a, size=128)}
+            from PIL import Image
+            for name, block in svg_corpus.PIXEL_BLOCK_SIZES.items():
+                if name == "pixelated_icon":
+                    continue   # its upscale is size//64, so the block edge is
+                               # only 8 px at DEFAULT_SIZE (and this test runs
+                               # at 128, where it is 2 px): not a fixed period
+                if name not in paths:
+                    continue
+                with Image.open(paths[name]) as im:
+                    rgb = im.convert("RGB")
+                w, h = rgb.size
+                self.assertEqual(w % block, 0, name + " is not a whole number of blocks")
+                self.assertEqual(h % block, 0, name + " is not a whole number of blocks")
+                px = rgb.load()
+                for y in range(0, h, block):
+                    for x in range(0, w, block):
+                        c0 = px[x, y]
+                        for dy in range(block):
+                            for dx in range(block):
+                                self.assertEqual(
+                                    px[x + dx, y + dy], c0,
+                                    "%s: block at (%d,%d) is not flat" % (name, x, y))
+                # the period really is `block`: a half-block step is not flat
+                half = max(1, block // 2)
+                self.assertTrue(
+                    any(px[x, y] != px[x + half, y] or px[x, y] != px[x, y + half]
+                        for y in range(0, h - half, half)
+                        for x in range(0, w - half, half)),
+                    "%s: no detail at half the recorded block size" % name)
+        finally:
+            shutil.rmtree(dir_a, ignore_errors=True)
+
+    def test_corpus_at_default_size_is_deterministic_and_recorded(self):
+        # the corpus_manifest()/manifest() contract for the NEW images at the
+        # size the gate actually runs (512): two builds, two identical
+        # manifests, ink_bbox + aspect recorded for every row.
+        dir_a = tempfile.mkdtemp(prefix="svg_corpus_512a_")
+        dir_b = tempfile.mkdtemp(prefix="svg_corpus_512b_")
+        try:
+            man_a = svg_corpus.manifest(svg_corpus.build_corpus(dir_a))
+            man_b = svg_corpus.manifest(svg_corpus.build_corpus(dir_b))
+            self.assertEqual(man_a, man_b)
+            self.assertEqual(len(man_a), 14)
+            for row in man_a:
+                self.assertIsNotNone(row["aspect"], row["name"])
+                self.assertIsNotNone(row["ink_bbox"], row["name"])
         finally:
             shutil.rmtree(dir_a, ignore_errors=True)
             shutil.rmtree(dir_b, ignore_errors=True)
