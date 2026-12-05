@@ -9,8 +9,8 @@
     [string]$SrcRoot = ""
 )
 
-# Builds the unified llama-modchip v3.2.5 engine on Windows (MinGW-w64 CPU or MSVC + CUDA).
-# Supports Qwen3.8-Flash-Next, DeepSeek-V4-Flash, and Nemotron-3.5-30B with zero-collision custom types:
+# Builds the unified llama-modchip v3.3.0 engine on Windows (MinGW-w64 CPU or MSVC + CUDA).
+# Supports Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, and Nemotron-3.5-30B with zero-collision custom types:
 #   - GGML_TYPE_Q2_0       = 42 (upstream 18 B/64 untouched)
 #   - GGML_TYPE_F8_E4M3    = 43 (upstream untouched)
 #   - GGML_TYPE_FRACTAL_64 = 44 (30 B/64)
@@ -22,9 +22,9 @@ $WindowsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot   = Split-Path -Parent $WindowsDir
 if (-not $SrcRoot) { $SrcRoot = Join-Path $RepoRoot "workspace" }
 
-$BaseCommit = "46eb1742db6d2caec1bfa848c5702b1bdcc815e5"
-$env:HF_UI_VERSION = "b12604"
-$PatchFile  = Join-Path $RepoRoot "patches\llama-modchip-v3.2.patch"
+$BaseCommit = "017c3a785bf2118947b3593f5f7696d4225f0306"
+$env:HF_UI_VERSION = "b12981"
+$PatchFile  = Join-Path $RepoRoot "patches\llama-modchip-v3.3.patch"
 $LlamaDir   = Join-Path $SrcRoot "llama.cpp-src"
 $OutDir     = if ($Cuda) { Join-Path $WindowsDir "bin-modchip-cuda" } else { Join-Path $WindowsDir "bin-modchip" }
 $BuildDir   = if ($Cuda) { Join-Path $LlamaDir "build-cuda" } else { Join-Path $LlamaDir "build-mingw" }
@@ -32,7 +32,7 @@ $BuildDir   = if ($Cuda) { Join-Path $LlamaDir "build-cuda" } else { Join-Path $
 function Fail([string]$Msg) { Write-Host "[!] $Msg" -ForegroundColor Red; exit 1 }
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "  llama-modchip v3.2.5 Unified Windows Engine Build (Qwen3.8 + DeepSeek-V4 + Nemotron)" -ForegroundColor Green
+Write-Host "  llama-modchip v3.3.0 Unified Windows Engine Build (Qwen4 + Qwen3.8 + DeepSeek-V4 + Nemotron)" -ForegroundColor Green
 Write-Host ("  Target : {0} | Backend: {1}" -f $Target, $(if ($Cuda) { "CUDA sm_$Arch + CPU (MSVC)" } else { "CPU Native SIMD (MinGW-w64)" })) -ForegroundColor Green
 Write-Host "================================================================================" -ForegroundColor Cyan
 
@@ -99,9 +99,9 @@ try {
         $cmd = @"
 call "$vcvars" >nul 2>&1
 set "PATH=$cudaRoot\bin;%PATH%"
-set "HF_UI_VERSION=b12604"
+set "HF_UI_VERSION=b12981"
 cd /d "$LlamaDir"
-cmake -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=12604 -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$Arch -DGGML_NATIVE=OFF $isaFlags -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF "-DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216"
+cmake -B "$BuildDir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_NUMBER=12981 -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$Arch -DGGML_NATIVE=OFF $isaFlags -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF "-DCMAKE_EXE_LINKER_FLAGS=/STACK:16777216"
 if errorlevel 1 exit /b 1
 cmake --build "$BuildDir" -j $jobs --target llama-server llama-cli llama-bench llama-perplexity llama-quantize
 "@
@@ -146,7 +146,7 @@ cmake --build "$BuildDir" -j $jobs --target llama-server llama-cli llama-bench l
         Write-Host "[*] Configuring ..." -ForegroundColor Cyan
         & cmake -B $BuildDir -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DLLAMA_BUILD_NUMBER=12604 `
+            -DLLAMA_BUILD_NUMBER=12981 `
             @mingwIsaArgs `
             -DGGML_OPENMP=OFF `
             -DLLAMA_CURL=OFF `

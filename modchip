@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ♟️ ./modchip — Unified CLI for llama-modchip v3.2.5 (16GB / 32GB / 64GB MaxQ)
+# ♟️ ./modchip — Unified CLI for llama-modchip v3.3.0 (Qwen4 + 16GB / 32GB / 64GB MaxQ)
 # ==============================================================================
 # Usage:
-#   ./modchip setup [args]          # Install unified v3.2.5 engine & select 16GB/32GB/64GB GGUF
-#   ./modchip download-bin [--all-tools] [dir]  # Download CPU-matched Linux x86_64 v3.2.5 binary (--all-tools adds bench/perplexity/quantize)
-#   ./modchip start [model.gguf]    # Start v3.2.5 CPU/Hybrid Server + Web UI Gateway in background
+#   ./modchip setup [args]          # Install unified v3.3.0 engine & select 16GB/32GB/64GB GGUF
+#   ./modchip download-bin [--all-tools] [dir]  # Download CPU-matched Linux x86_64 v3.3.0 binary (--all-tools adds bench/perplexity/quantize)
+#   ./modchip start [model.gguf]    # Start v3.3.0 CPU/Hybrid Server + Web UI Gateway in background
 #   ./modchip chat [-p "prompt"]    # Interactive terminal chat with live tok/s & RouteCrack 2.0 telemetry
 #   ./modchip bench                 # Run 2-stage speed test & print shareable CPU scorecard
 #   ./modchip eval [args]           # Run 100-pt Quality, Tool-Calling, Coding & Needle Gate
 #   ./modchip web                   # Open Live Web Chat & Telemetry HUD (http://127.0.0.1:8787)
 #   ./modchip claude [args]         # Launch Claude Code CLI wired to local CPU engine
 #   ./modchip status                # Inspect live server, HugePages & per-UID Modchip SHM
-#   ./modchip checksums             # Print pinned v3.2.5 Fleet GGUF & portable binary SHA-256s
+#   ./modchip checksums             # Print pinned v3.3.0 Fleet GGUF & portable binary SHA-256s
 #   ./modchip tui                   # Launch interactive Curses TUI controller
 #   ./modchip stop                  # Stop background server & gateway
 #   ./modchip svg <install|start|stop|status|run|digest> [args]  # Unlimited-SVG raster→vector helper (:8790)
@@ -79,10 +79,17 @@ NEMOTRON_VQ3_SHA256="04a460cdd831002d80b2f47ec5d70e7a92227abcf0a57f31ad73fe0bd50
 NEMOTRON_FRACTAL_SHA256="3a3a09eac29b5906397ca6a93d2ff0f566fca0bdd365294d067aeb5d0ebf4a1b"
 NEMOTRON_ABLIT_SHA256="75da8372f3896bfacd103f3cb85bf22b729d39cb1efce82fb3c838ab2af53e57"
 MONZA_V3_SHA256="5f1df36927b56d761ede5359c1212d8443cee8330269062c0a0a3c96ed616038"
+UNLIMITED_SVG_MAXQ_SHA256="282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288"
+UNLIMITED_SVG_MAXQ4_SHA256="8f167fbb6574f3df5f5640c0d20f0948ce7236924a7d75871cf26960836c823f"
+UNLIMITED_SVG_Q8_SHA256="40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc"
+UNLIMITED_SVG_MMPROJ_F16_SHA256="082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0"
+UNLIMITED_SVG_MMPROJ_BF16_SHA256="7dceb8ab46ff350c66ba0d6665d32fb6524109ccaf7b79a43538864bebb3fc71"
 VQ3_MODEL="${WORKSPACE_DIR}/models/NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64.gguf"
 NEMO_MAXQ_16GB_MODEL="${WORKSPACE_DIR}/models/NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB.gguf"
 NEMOTRON_ABLIT_MODEL="${WORKSPACE_DIR}/models/NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64.gguf"
 MONZA_V3_MODEL="${WORKSPACE_DIR}/models/Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf"
+UNLIMITED_SVG_MAXQ_MODEL="${WORKSPACE_DIR}/models/unlimited-svg/Synchopate-Unlimited-SVG-MaxQ.gguf"
+UNLIMITED_SVG_Q8_MODEL="${WORKSPACE_DIR}/models/unlimited-svg/Synchopate-Unlimited-SVG-Q8_0.gguf"
 # Legacy v2.5.x local paths (withdrawn from Hugging Face Nov 2026; retained locally only for existing downloads)
 DSV4_MAXQ_MODEL="${WORKSPACE_DIR}/models/dsv4-maxq-fractal/DeepSeek-V4-Flash-0731-MaxQ-Fractal-00001-of-00003.gguf"
 DSV4_VQ3_MODEL="${WORKSPACE_DIR}/models/dsv4-vq3/DeepSeek-V4-Flash-0731-VQ3-00001-of-00003.gguf"
@@ -126,6 +133,10 @@ resolve_default_model() {
         printf '%s\n' "$NEMOTRON_ABLIT_MODEL"
     elif [[ -f "$MONZA_V3_MODEL" ]]; then
         printf '%s\n' "$MONZA_V3_MODEL"
+    elif [[ -f "$UNLIMITED_SVG_MAXQ_MODEL" ]]; then
+        printf '%s\n' "$UNLIMITED_SVG_MAXQ_MODEL"
+    elif [[ -f "$UNLIMITED_SVG_Q8_MODEL" ]]; then
+        printf '%s\n' "$UNLIMITED_SVG_Q8_MODEL"
     elif [[ -f "$DSV4_MAXQ_MODEL" ]]; then
         printf '%s\n' "$DSV4_MAXQ_MODEL"
     elif [[ -f "$DSV4_VQ3_MODEL" ]]; then
@@ -299,7 +310,7 @@ cmd_start() {
 
     if [[ ! -f "$model" ]]; then
         echo -e "${YELLOW}[!] Model file not found at: ${model}${RESET}"
-        echo -e "    • Run ${BOLD}./modchip setup${RESET} to install the v3.2.5 engine & select your RAM tier (16 GB / 32 GB / 64 GB),"
+        echo -e "    • Run ${BOLD}./modchip setup${RESET} to install the v3.3.0 engine & select your RAM tier (16 GB / 32 GB / 64 GB),"
         echo -e "    • Or bring your own GGUF: ${BOLD}./modchip start /path/to/your_model.gguf${RESET}"
         exit 1
     fi
@@ -335,7 +346,7 @@ cmd_start() {
             echo -e "${YELLOW}[!] start_server.sh not found. Running './modchip setup --skip-model --model $model' first...${RESET}"
             "${REPO_ROOT}/install.sh" --skip-model --model "$model"
         fi
-        echo -e "${CYAN}[*] Starting llama-modchip v3.2.5 Engine ($(basename "$model")) in background...${RESET}"
+        echo -e "${CYAN}[*] Starting llama-modchip v3.3.0 Engine ($(basename "$model")) in background...${RESET}"
         SERVER_HOST="${SERVER_HOST}" nohup "${REPO_ROOT}/start_server.sh" "$model" "$@" > "${WORKSPACE_DIR}/logs/server.log" 2>&1 &
         echo $! > "$SERVER_PID_FILE"
         if [[ -n "$explicit_model" ]]; then
@@ -543,7 +554,7 @@ ensure_ready_and_running() {
         return 0
     fi
     if [[ ! -f "$DEFAULT_MODEL" ]] || [[ ! -x "${WORKSPACE_DIR}/bin/llama-server-nemotron" ]]; then
-        echo -e "${CYAN}[*] First run detected — installing v3.2.5 engine & downloading model automatically...${RESET}"
+        echo -e "${CYAN}[*] First run detected — installing v3.3.0 engine & downloading model automatically...${RESET}"
         "${REPO_ROOT}/install.sh"
         DEFAULT_MODEL="$(resolve_default_model)"
     fi
@@ -587,7 +598,7 @@ cmd_quantize() {
     if [[ $# -gt 0 && -x "$qbin" ]]; then
         exec "$qbin" "$@"
     fi
-    echo -e "${CYAN}[i] Pre-quantized MaxQ v3.2.5 checkpoints (16 GB / 32 GB / 64 GB) are distributed directly on Hugging Face:${RESET}"
+    echo -e "${CYAN}[i] Pre-quantized MaxQ v3.3.0 checkpoints (16 GB / 24 GB / 32 GB / 64 GB) are distributed directly on Hugging Face:${RESET}"
     echo -e "    Run ${BOLD}./modchip setup${RESET} to download & verify any Aligned or Abliterated checkpoint."
     echo -e "    For standard GGUF quantization via llama-quantize, install all binaries with ${BOLD}./modchip download-bin --all-tools${RESET}."
 }
@@ -730,13 +741,13 @@ cmd_claude() {
     elif [[ "$raw_model" == *[Nn]emotron* ]]; then
         if [[ "$raw_model" == *[Aa]bliterated* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64"
-            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B-A3B Hybrid Mamba-2 · v3.2.5 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
+            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64 (30B-A3B Hybrid Mamba-2 · v3.3.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
         elif [[ "$raw_model" == *[Mm]ax[Qq]*16* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB"
             model_banner="NVIDIA-Nemotron-3.5-30B-A3B-MaxQ-16GB (30B-A3B Hybrid Mamba-2 · Standard ggml · RouteCrack 2.0 · CPU/Metal/CUDA)"
         elif [[ "$raw_model" == *[Vv][Qq]3* ]]; then
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64"
-            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B-A3B Hybrid Mamba-2 · v3.2.5 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
+            model_banner="NVIDIA-Nemotron-3.5-30B-A3B-VQ3-64 (30B-A3B Hybrid Mamba-2 · v3.3.0 VQ3-64 · RouteCrack 2.0 · 256K CPU)"
         else
             model_id="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64"
             model_banner="NVIDIA-Nemotron-3.5-30B-A3B-Fractal-64 (30B-A3B Hybrid Mamba-2 · 256K CPU)"
@@ -744,6 +755,9 @@ cmd_claude() {
     elif [[ "$raw_model" == *[Ii]nkling* || "$raw_model" == *[Mm]onza* ]]; then
         model_id="Inkling-2-Mini-Monza-RS-v3-Ultimate"
         model_banner="Inkling-2-Mini Monza-RS v3 (26.07B / 128 experts · 14.34 GiB · AVX-512 Fusion + RouteCrack 2.0 · Apache 2.0)"
+    elif [[ "$raw_model" == *[Uu]nlimited*[Ss][Vv][Gg]* ]]; then
+        model_id="Synchopate-Unlimited-SVG-MaxQ"
+        model_banner="baidu/Unlimited-SVG MaxQ (3.34B / 0.5B Active · 2.22 GiB + F16 mmproj · 85–100 tok/s Pure CPU · MIT)"
     elif [[ -n "$raw_model" ]]; then
         model_id="$(basename "$raw_model" .gguf | sed -E 's/-00001-of-[0-9]+$//')"
         model_banner="$model_id"
@@ -809,29 +823,29 @@ cmd_download_bin() {
     local flags=""
     [[ -r /proc/cpuinfo ]] && flags="$(grep -m1 -E '^flags' /proc/cpuinfo || true)"
     local isa_suffix="avx2"
-    local srv_sha256="b3e020b79c90b6e74a0cbbf5139328b0f3c6846f4df9dc87b2b02b0d254e04a0"
-    local cli_sha256="6f2cefe4ebde0a17f48f4806f78864199234b16bce058f0d940a8de8936562ed"
-    local bnc_sha256="b3f49ea43ce3160045d16a39f5c911f904deeae1bd55e5c5fac86f17746865fe"
-    local ppl_sha256="23fe1848171a3f987aebb724181ac60e30b20edcb3326f3569f801238f48b5d0"
-    local qnt_sha256="d24d290280a2bfcae02ae8823f90b3d4c941ce3d85c4e3362e5f7e08f7169704"
+    local srv_sha256="2aab0c4a5dda366db4ab2d2acabc008807758f42d4235fafc05761a6b66e0d82"
+    local cli_sha256="533481abf8b81749475cf4eede4fb16a2db3c9d8a557be3ecd2698ec86957969"
+    local bnc_sha256="a6bf33555cb44d8a224008b10ddae17a2f6ee6bf52fcea4919745c95037b4cb6"
+    local ppl_sha256="00034e7267b476e3f297919de9f19617399e4d21bc7ed8c76ebb865a60903f8c"
+    local qnt_sha256="57f26416e23c3c5feae2ce603152c281a319cc58dc0d6b8317b335f3d13650e3"
     if echo "$flags" | grep -q "avx512f" && echo "$flags" | grep -qE "avx512_?vbmi" && echo "$flags" | grep -qE "avx512_?vnni"; then
         isa_suffix="avx512"
-        srv_sha256="0bdd029b230539c49810ef330e44d8d9e3d294f0e7dad8ddff7122d7ca0dba70"
-        cli_sha256="9b8882d9a2d06eb63c677f3134f1d867dda40868cf2ac9632cff5491f2b4d5b9"
-        bnc_sha256="cc12a5c421524d3677f4d013efa1ca97dc77568889c951fd716e295554583b34"
-        ppl_sha256="426ae9e60088c046a3176fb5adf1d7d2255c34caa56d101511ff4a341091328c"
-        qnt_sha256="e252d4b064ed55d9f0c216b36942955461bd7e183365fa8a4ab37c98a6d553da"
+        srv_sha256="c9a0515ec33d3e85131b3758093490564d5ae61895cca5cf5d5c8c0e0184ef77"
+        cli_sha256="aa0fa39b76417585346de5f7cc903491f120cde09191b81be26d27f00571f299"
+        bnc_sha256="64c463a4c7627f7453221d818a6fb9e5d5c9118e4e75092b7868a3040e1ded21"
+        ppl_sha256="882b27a45f6faf6475b59d5ebe54d3cddd7e208ff40116c8486163cb6801da27"
+        qnt_sha256="992d80e917ed149ab10fbcdbde652a37e80df4da7a97b27efd9c521d094ce2a2"
     elif ! echo "$flags" | grep -q "avx2"; then
         echo -e "${YELLOW}[!] CPU lacks AVX2; run './modchip setup --source' to compile scalar/AVX1 fallback from source.${RESET}"
         exit 1
     fi
     local srv_asset="llama-server-modchip-linux-x86_64-${isa_suffix}"
     local cli_asset="llama-cli-modchip-linux-x86_64-${isa_suffix}"
-    local base_url="https://github.com/synchopate/llama-modchip/releases/download/v3.2.5"
+    local base_url="https://github.com/synchopate/llama-modchip/releases/download/v3.3.0"
     local fallback_url="https://huggingface.co/Synchopate/Qwen3.8-Flash-Next-MaxQ-64GB-GGUF/resolve/main"
     local tools_msg="${srv_asset} & ${cli_asset}"
     [[ "$all_tools" == "1" ]] && tools_msg="${srv_asset}, ${cli_asset}, llama-bench, llama-perplexity & llama-quantize"
-    echo -e "${CYAN}[*] CPUID detected '${isa_suffix}' ISA — downloading portable v3.2.5 ${tools_msg} (static libgomp/libstdc++, GLIBC <= 2.30)...${RESET}"
+    echo -e "${CYAN}[*] CPUID detected '${isa_suffix}' ISA — downloading portable v3.3.0 ${tools_msg} (static libgomp/libstdc++, GLIBC <= 2.30)...${RESET}"
     if ! (curl -fL --progress-bar -o "${dest_dir}/${srv_asset}.part" "${base_url}/${srv_asset}" \
         || curl -fL --progress-bar -o "${dest_dir}/${srv_asset}.part" "${fallback_url}/${srv_asset}"); then
         echo -e "${YELLOW}[!] Failed to download ${srv_asset} from both GitHub Release and Hugging Face mirror.${RESET}" >&2
@@ -890,7 +904,7 @@ cmd_download_bin() {
             exit 1
         fi
     done
-    echo -e "${GREEN}[✓] Installed & verified ${dest_dir}/${srv_asset} (v3.2.5 SHA-256 + --version OK)${RESET}"
+    echo -e "${GREEN}[✓] Installed & verified ${dest_dir}/${srv_asset} (v3.3.0 SHA-256 + --version OK)${RESET}"
     if [[ "$all_tools" == "1" ]]; then
         echo -e "${GREEN}[✓] Companion tools ready in ${dest_dir}: llama-cli, llama-bench, llama-perplexity, llama-quantize${RESET}"
     else
@@ -899,7 +913,7 @@ cmd_download_bin() {
 }
 
 cmd_checksums() {
-    echo -e "${BOLD}Pinned llama-modchip v3.2.5 Fleet GGUF & Binary SHA-256 Checksums:${RESET}"
+    echo -e "${BOLD}Pinned llama-modchip v3.3.0 Fleet GGUF & Binary SHA-256 Checksums:${RESET}"
     echo "# 32 GB & 64 GB Tiers — Qwen3.8-Flash-Next-MaxQ"
     printf '%s  %s\n' "$QWEN38_64GB_SHARD1_SHA256" "Qwen3.8-Flash-Next-MaxQ-64GB-00001-of-00002.gguf (46,449,692,736 B · qwen38-64gb)"
     printf '%s  %s\n' "$QWEN38_64GB_ABLIT_SHARD1_SHA256" "Qwen3.8-Flash-Next-MaxQ-64GB-Abliterated-00001-of-00002.gguf (46,449,692,736 B · qwen38-64gb-ablit)"
@@ -918,19 +932,25 @@ cmd_checksums() {
     printf '%s  %s\n' "$NEMOTRON_ABLIT_SHA256" "NVIDIA-Nemotron-3.5-30B-A3B-Abliterated-VQ3-64.gguf (14,282,559,488 B · nemotron-ablit · types 44/45)"
     echo "# Looped-MoE Reasoning — Inkling-2-Mini Monza-RS v3 (Apache 2.0)"
     printf '%s  %s\n' "$MONZA_V3_SHA256" "Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf (15,398,405,888 B · monza · 100% std ggml)"
-    echo "# Portable llama-modchip v3.2.5 Linux x86_64 Binaries, Tarball & Patch (GLIBC <= 2.30)"
-    printf '%s  %s\n' "9c1e8815f71dc673bece491fa836191bb02d6f3420b372dceed995b975145760" "patches/llama-modchip-v3.2.patch"
-    printf '%s  %s\n' "0bdd029b230539c49810ef330e44d8d9e3d294f0e7dad8ddff7122d7ca0dba70" "llama-server-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "b3e020b79c90b6e74a0cbbf5139328b0f3c6846f4df9dc87b2b02b0d254e04a0" "llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)"
-    printf '%s  %s\n' "9b8882d9a2d06eb63c677f3134f1d867dda40868cf2ac9632cff5491f2b4d5b9" "llama-cli-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "6f2cefe4ebde0a17f48f4806f78864199234b16bce058f0d940a8de8936562ed" "llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)"
-    printf '%s  %s\n' "cc12a5c421524d3677f4d013efa1ca97dc77568889c951fd716e295554583b34" "llama-bench-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "b3f49ea43ce3160045d16a39f5c911f904deeae1bd55e5c5fac86f17746865fe" "llama-bench-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "426ae9e60088c046a3176fb5adf1d7d2255c34caa56d101511ff4a341091328c" "llama-perplexity-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "23fe1848171a3f987aebb724181ac60e30b20edcb3326f3569f801238f48b5d0" "llama-perplexity-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "e252d4b064ed55d9f0c216b36942955461bd7e183365fa8a4ab37c98a6d553da" "llama-quantize-modchip-linux-x86_64-avx512"
-    printf '%s  %s\n' "d24d290280a2bfcae02ae8823f90b3d4c941ce3d85c4e3362e5f7e08f7169704" "llama-quantize-modchip-linux-x86_64-avx2"
-    printf '%s  %s\n' "75d7517bab912b4af4554507fe647878c581cf0805101c154c637654c8c6eba7" "llama-modchip-v3.2.5-linux-x86_64.tar.gz"
+    echo "# Multimodal Vision-to-SVG — baidu/Unlimited-SVG (MIT · 100% std ggml + Baked Plain Jinja)"
+    printf '%s  %s\n' "$UNLIMITED_SVG_MAXQ_SHA256" "Synchopate-Unlimited-SVG-MaxQ.gguf (2,382,810,656 B · unlimited-svg · Q5_K+Q8_0 MaxQ)"
+    printf '%s  %s\n' "$UNLIMITED_SVG_MAXQ4_SHA256" "Synchopate-Unlimited-SVG-MaxQ-4bit.gguf (1,914,883,616 B · unlimited-svg-4bit · IQ4_NL+Q8_0)"
+    printf '%s  %s\n' "$UNLIMITED_SVG_Q8_SHA256" "Synchopate-Unlimited-SVG-Q8_0.gguf (3,125,988,704 B · unlimited-svg-q8 · Q8_0)"
+    printf '%s  %s\n' "$UNLIMITED_SVG_MMPROJ_F16_SHA256" "mmproj-Unlimited-SVG-F16.gguf (825,245,792 B · Vision Projector F16)"
+    printf '%s  %s\n' "$UNLIMITED_SVG_MMPROJ_BF16_SHA256" "mmproj-Unlimited-SVG-BF16.gguf (826,425,440 B · Vision Projector BF16)"
+    echo "# Portable llama-modchip v3.3.0 Linux x86_64 Binaries, Tarball & Patch (GLIBC <= 2.30)"
+    printf '%s  %s\n' "792c03df9916fcd039bebbac58877e5b9a5b08f26c5599090df547c1c0356259" "patches/llama-modchip-v3.3.patch"
+    printf '%s  %s\n' "c9a0515ec33d3e85131b3758093490564d5ae61895cca5cf5d5c8c0e0184ef77" "llama-server-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "2aab0c4a5dda366db4ab2d2acabc008807758f42d4235fafc05761a6b66e0d82" "llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)"
+    printf '%s  %s\n' "aa0fa39b76417585346de5f7cc903491f120cde09191b81be26d27f00571f299" "llama-cli-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "533481abf8b81749475cf4eede4fb16a2db3c9d8a557be3ecd2698ec86957969" "llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)"
+    printf '%s  %s\n' "64c463a4c7627f7453221d818a6fb9e5d5c9118e4e75092b7868a3040e1ded21" "llama-bench-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "a6bf33555cb44d8a224008b10ddae17a2f6ee6bf52fcea4919745c95037b4cb6" "llama-bench-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "882b27a45f6faf6475b59d5ebe54d3cddd7e208ff40116c8486163cb6801da27" "llama-perplexity-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "00034e7267b476e3f297919de9f19617399e4d21bc7ed8c76ebb865a60903f8c" "llama-perplexity-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "992d80e917ed149ab10fbcdbde652a37e80df4da7a97b27efd9c521d094ce2a2" "llama-quantize-modchip-linux-x86_64-avx512"
+    printf '%s  %s\n' "57f26416e23c3c5feae2ce603152c281a319cc58dc0d6b8317b335f3d13650e3" "llama-quantize-modchip-linux-x86_64-avx2"
+    printf '%s  %s\n' "c34d59ae205b6fd85f376dfe9139f35385c34399bbddf24e09b4768d1294aa17" "llama-modchip-v3.3.0-linux-x86_64.tar.gz"
 }
 
 cmd_tui() {

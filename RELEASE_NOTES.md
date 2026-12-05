@@ -1,6 +1,51 @@
-# Release Notes — `llama-modchip` (`v3.2.5`)
+# Release Notes — `llama-modchip` (`v3.3.0`)
 
 > **Quick Links:** [Overview (`README.md`)](README.md) · [LUT-VQ3-64 & MaxQ-v4 Quality Gate (`benchmarks/QUALITY_GATE_VQ3_64.md`)](benchmarks/QUALITY_GATE_VQ3_64.md) · [Technical Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [Windows Port & Hybrid Pack (`windows/README.md`)](windows/README.md) · [Fractal-MoE Quality Gate (`benchmarks/FRACTAL_MOE_QUALITY_GATE.md`)](benchmarks/FRACTAL_MOE_QUALITY_GATE.md) · [`RouteCrack 2.0` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Engineering FAQ (`FAQ.md`)](FAQ.md)
+
+---
+
+## `v3.3.0` — Day-Zero `Qwen4-35B-A3B` CPU Engine (`+28.0%` Prefill, `+55.2%` Decode w/ `SealKV` + `RouteCrack 2.0`), Native CPU `SealKV` on `QSA`, Drop-In `--ple` Engram Shards & `llama.cpp @ 017c3a785` (`b12981`) Rebase
+
+**Release Date:** December 2026  
+**Highlights:**
+1. **Day-Zero `Qwen4-35B-A3B` (`qwen4exp`) CPU Acceleration (`patches/llama-modchip-v3.3.patch`, rebased onto `ggml-org/llama.cpp @ 017c3a785` / `b12981`, [`JSON`](benchmarks/results/qwen4_35b_modchip_v33.json)):**
+   - **AVX-512 Hyper-Connection & Lightning Indexer Fast Paths:** Adds AVX-512 `dsv4_hc_pre`/`dsv4_hc_post` kernels plus early `-inf` skip in the `Qwen4` Lightning Indexer (active by default with zero config).
+   - **Zero-Leak Automatic Host `hc_*` BF16/F16 → `Q8_0` Repack (`MODCHIP_HC_QUANT=q8_0` default, override `off`):** Automatically repacks `qwen4exp` Hyper-Connection projection tensors on host load using RAII `std::unique_ptr<uint8_t[]>` (`684.7 MB → 363.8 MB`, `-46.9%` HC bandwidth), verified **0 leaks / 0 UB** under ASan + UBSan (`38/38` `test-quantize-fns` PASS).
+   - **Zero-Config Measured Speed & Quality (`Ryzen 9 9955HX`, 16C Zen 5, 0 GPU, `Qwen4-35B-A3B-Q4_K_M`):**
+     - `llama-bench`: **`pp512 = 239.10 ± 2.10 tok/s`** (**`+28.0%`** vs. upstream stock `186.78 tok/s`), **`tg128 = 17.17 ± 0.08 tok/s`** (vs. `15.99 tok/s`).
+     - Portable `GLIBC <= 2.30` binary live smoke: `-avx512` **`226.74 ± 1.04 pp512 / 16.77 ± 0.15 tg64`**; `-avx2` (`ZMM=0`) **`177.07 ± 3.89 pp512 / 17.14 ± 0.29 tg64`**.
+     - `MMLU-300` (4-way logprob): **`254/300 (84.67%)`**, Blind-250 **`211/250`**, 4-way NLL **`0.4995`** (beats upstream stock `253/300 = 84.33%`, `209/250`, NLL `0.5167`).
+2. **Native CPU `SealKV` (`--sealkv k4v4|k4v2|k2v2`) Wired Directly into `Qwen4` `QSA` Sparse Attention (`src/llama-sealkv.h`, `src/models/qwen4exp.cpp`, `src/llama-kv-cache.cpp`):**
+   - Ports native CPU `SealKV` onto `017c3a785` and wires it into `qwen4exp::graph::build_attn_qsa` with a null-buffer guard on hybrid `v_idxs`/`k_idxs` (`llama_kv_cache::set_input_{k,v}_idxs`) and silenced spurious warnings on indexer/shared caches.
+   - **Verified on 10-Chunk WikiText-2 + 10,477-Token Needle-in-a-Haystack + `RouteCrack 2.0` (`Qwen4-35B-A3B-Q4_K_M`, 0 GPU):**
+     - `Q8_0` KV + `RC2`: `PPL10 = 8.2216`, `3×256 = 21.74 t/s`, `NIAH(10,477) = PASS`, `pp = 112.4`, `tg = 22.75 t/s`.
+     - `SealKV k4v4` + `RC2`: `PPL10 = 8.3060`, `3×256 = 21.89 t/s`, `NIAH = PASS`, `pp = 125.9 (+12.0%)`, `tg = 23.24 t/s`.
+     - **`SealKV k4v2` + `RC2` (3× smaller KV):** **`PPL10 = 8.2182`** (beats `Q8_0`!), `3×256 = 21.74 t/s`, `NIAH = PASS`, **`pp = 126.3 (+12.4%)`**, `tg = 23.00 t/s`.
+     - **`SealKV k2v2` + `RC2` (4× smaller KV vs `Q8_0` / 8× vs `F16`):** `PPL10 = 8.3341`, `3×256 = 21.83 t/s`, `NIAH = PASS`, `pp = 123.3 (+9.7%)`, **`tg = 24.75 t/s`** (**`+8.8%`** vs `Q8_0` KV, **`+55.2%`** vs upstream stock `15.95 t/s`!).
+3. **Drop-In `--ple` Engram Shards Breaking the `QK_K=256` Wall on `Qwen4-35B-A3B` (`per_layer_token_embd.weight`, `160,003,584 × 128`):**
+   - Because `Qwen4`'s `d_ple = 128` is incompatible with `QK_K = 256` K-quants, stock quantizers stall at `11.52 GB` (`IQ4_NL`) or `14.08 GB` (`Q5_0`). Our forged drop-in `--ple` shards override `per_layer_token_embd.weight` on ANY `Qwen4-35B-A3B` GGUF:
+     - **`Qwen4-35B-A3B-engram-SignedQ2_0.gguf`** (`5.760 GB`, `-50.0%` vs Unsloth `IQ4_NL`, **100% stock `llama.cpp` compatible**, `SHA256 = e51a7ae9861c811807b1996031257c8570d8cfb0f8e67f44c9e5f011c358b399`): `WT2 PPL30 = 6.1758`, `MMLU-300 = 252/300 (84.00%)`, `RC2+SealKV k4v2 = 22.77 t/s`.
+     - **`Qwen4-35B-A3B-engram-VQ3_64.gguf`** (`7.680 GB`, `-33.3%` vs Unsloth, `-45.5%` vs `Q5_0`, `SHA256 = aebbd964d320f07fa580e8aaca1707d7820387448a54c57a5dc2b8413c8e2aeb`): `WT2 PPL30 = 6.1508`, **`MMLU-300 = 254/300 (84.67%)`** (ties `14.08 GB Q5_0`!), `RC2+SealKV k4v2 = 22.10 t/s`.
+     - **`Qwen4-35B-A3B-engram-MXFP4.gguf`** (`10.880 GB`, `-5.6%` vs Unsloth, **100% stock `llama.cpp` compatible**, `SHA256 = c65d0bb9b001af02722ead451f773f3ecb3ac1a6c04270e73b6bfd6b52602485`): **`WT2 PPL30 = 6.1176`** (beats `14.08 GB Q5_0` `6.1248`/`6.1403`!), **`MMLU-300 = 257/300 (85.67%)`**, Blind-250 **`213/250 (85.20%)`**, NLL **`0.4930`**, `RC2+SealKV k4v2 = 20.83 t/s`.
+   - **Head-to-Head Certified `Synchopate Qwen4-35B-A3B` 3-Tier Lineup (Baked `blk.40` MTP, FP64 Woodbury DualGram) vs. `Unsloth UD-Q4_K_XL + MTP` (`38.25 GB` disk, `27.82 GiB` peak `VmHWM`, `6.0507` PPL, `252/300` MMLU, `13.66` base / `17.31` `RC2+SealKV k4v2`):**
+     - **`Synchopate-Q8-Smart` + `MXFP4`** (`49.11 GB` vs `62.00 GB` Unsloth `Q8_0+MTP`, `38.49 GiB` `VmHWM`, **100% stock `ggml`**, `SHA256 = 4c7d85ea2ba50311e50a3ecc4e0dcdd56eeb937607c53efeacbef82d6870017a`): **`WT2 PPL30 = 6.0275`**, **`MMLU-300 = 256/300 (85.33%)`** / Blind-250 **`213/250 (85.20%)`**, `17.06 t/s` (`3×256`), **`164.2 pp / 20.03 tg`** (`10,477`-tok NIAH `PASS`).
+     - **`Synchopate-MaxQ-32GB` + `VQ3_64`** (`28.81 GB` disk `-9.44 GB`, **`22.53 GiB` `VmHWM`** `-5.27 GiB`, `SHA256 = 7ff98829516cb5704d0889ffc8c365e103bd89634fbd0ff78e223344f5cfb7c7`): `WT2 PPL30 = 6.1048`, `MMLU-300 = 250/300 (83.33%)`, **`23.83 t/s` (`+37.7%`)**, **`199.4 pp (+40.5%) / 26.78 tg (+45.8%)`** (`10,477`-tok NIAH `PASS`).
+     - **`Synchopate-MaxQ-24GB` + `Signed-Q2_0`** (`22.06 GB` disk `-10.83 GB` vs `UD-Q3_K_XL+MTP`, **`18.52 GiB` `VmHWM`** `-9.28 GiB`, `SHA256 = 1f545c5b3a31f51cbc1850e80ce02b5722d9b9ad7d797754980ec3ac2e8da20d`): `WT2 PPL30 = 6.2977`, `MMLU-300 = 246/300 (82.00%)`, **`28.25 t/s` (`+63.2%`)**, **`169.6 pp / 31.52 tg (+71.6%)`** (`10,477`-tok NIAH `PASS`).
+   - **Zero prior Fleet GGUF regressions** — all `v3.1.1`/`v3.2.5` Fleet GGUF SHA-256s (`Qwen3.8`, `DeepSeek-V4`, `Nemotron-3.5`, `Inkling-2-Mini`) and zero-collision ABI enums (`41..45`) remain 100% intact.
+4. **12 Rebuilt Static-`libgomp` Portable `GLIBC_2.30` Linux `x86_64` Binaries, Tarball & Patch (`v3.3.0` `SHA256SUMS`)**:
+   - Built on `ubuntu:20.04` (`g++-10.5.0` + `CMake 3.28.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0` `%zmm` in `-avx2`, `0` `vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, embedded Web UI):
+     - `792c03df9916fcd039bebbac58877e5b9a5b08f26c5599090df547c1c0356259  llama-modchip-v3.3.patch`
+     - `c9a0515ec33d3e85131b3758093490564d5ae61895cca5cf5d5c8c0e0184ef77  llama-server-modchip-linux-x86_64-avx512`
+     - `2aab0c4a5dda366db4ab2d2acabc008807758f42d4235fafc05761a6b66e0d82  llama-server-modchip-linux-x86_64-avx2` *(and `llama-server-modchip-linux-x86_64`)*
+     - `aa0fa39b76417585346de5f7cc903491f120cde09191b81be26d27f00571f299  llama-cli-modchip-linux-x86_64-avx512`
+     - `533481abf8b81749475cf4eede4fb16a2db3c9d8a557be3ecd2698ec86957969  llama-cli-modchip-linux-x86_64-avx2` *(and `llama-cli-modchip-linux-x86_64`)*
+     - `64c463a4c7627f7453221d818a6fb9e5d5c9118e4e75092b7868a3040e1ded21  llama-bench-modchip-linux-x86_64-avx512`
+     - `a6bf33555cb44d8a224008b10ddae17a2f6ee6bf52fcea4919745c95037b4cb6  llama-bench-modchip-linux-x86_64-avx2`
+     - `882b27a45f6faf6475b59d5ebe54d3cddd7e208ff40116c8486163cb6801da27  llama-perplexity-modchip-linux-x86_64-avx512`
+     - `00034e7267b476e3f297919de9f19617399e4d21bc7ed8c76ebb865a60903f8c  llama-perplexity-modchip-linux-x86_64-avx2`
+     - `992d80e917ed149ab10fbcdbde652a37e80df4da7a97b27efd9c521d094ce2a2  llama-quantize-modchip-linux-x86_64-avx512`
+     - `57f26416e23c3c5feae2ce603152c281a319cc58dc0d6b8317b335f3d13650e3  llama-quantize-modchip-linux-x86_64-avx2`
+     - `c34d59ae205b6fd85f376dfe9139f35385c34399bbddf24e09b4768d1294aa17  llama-modchip-v3.3.0-linux-x86_64.tar.gz`
 
 ---
 
@@ -108,7 +153,7 @@
 
 **Release Date:** November 2026  
 **Highlights:**
-1. **Opt-In C++ Implementation of Apple `LoopCD` (`arXiv:2610.02185`) & Variable Loop Depth for `Inkling-2-Mini` (`src/models/inkling2-loop.cpp`, `src/models/models.h`, [`patches/llama-modchip-v3.2.patch`](patches/llama-modchip-v3.2.patch))**:
+1. **Opt-In C++ Implementation of Apple `LoopCD` (`arXiv:2610.02185`) & Variable Loop Depth for `Inkling-2-Mini` (`src/models/inkling2-loop.cpp`, `src/models/models.h`, [`patches/archive/llama-modchip-v3.2.patch`](patches/archive/llama-modchip-v3.2.patch))**:
    - **100% Opt-In / Zero Overhead When Unset (`MODCHIP_LOOPCD_MODE=off` default):** When unset, `llama-modchip v3.2.2` executes bit-identically to `v3.2.1` with zero extra loop cache slots and zero added compute.
    - **Three Contrastive Loop Decoding Modes (Single-Env-Var Ergonomic Defaults + Per-Parameter Overrides):**
      - `MODCHIP_LOOPCD_MODE=adaptive` *(Recommended opt-in, defaults `MODCHIP_LOOPCD_OMEGA=0.50`, `MODCHIP_LOOPCD_REF=0` [Pass 1])*: Implements `LoopCD-Logits` Adaptive Margin-Gated contrastive decoding (`Eq. 4`), applying `(1 + w_t) * z_R - w_t * z_r` where `w_t = omega * (1 - clamp(margin_R / (margin_R + margin_r + eps), 0, 1))`, boosting uncertain tokens while sparing confident predictions.
@@ -155,7 +200,7 @@
    - **Verified Zen 5 CPU Speedup & WikiText-2 Parity (published portable `v3.2.1` binary `llama-bench-modchip-linux-x86_64-avx512`, `Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf` `14.34 GiB`, `Ryzen 9 9955HX`, `-p 512 -n 128 -r 3 -t 16 -ngl 0 -fa 1`, [`JSON`](benchmarks/results/inkling2_monza_v3_fuse_zen5_v321.json)):** **`227.43 tok/s` prefill (`+144.6%`, `2.45×`)** and **`13.29 tok/s` decode (`+27.8%`)** with default `MODCHIP_INK2_FUSE=1 LLAMA_NT_STREAM_MM=1 MODCHIP_GEMM_TILE=1` vs. same-binary unfused `FUSE=0 NTA=0 TILE=0` (`92.98 / 10.40 tok/s`; `+146.7%` / `+24.8%` vs. `FUSE=0 NTA=1 TILE=0` `92.19 / 10.65 tok/s`), reaching **`13.87 tok/s` (`+33.4%`, `94.4%` of DDR5 bandwidth ceiling)** at `-t 8 -lm none` with `MODCHIP_PIN_CORES=1` (`13.80 tok/s` mmap; `10.57 tok/s` at `d=8192` `-t 16`). Measured WikiText-2 parity: `PP512` (5,120 tok) `Mean KLD = 0.00183` (`99.96%` log-PPL corr, `98.08%` top-1); 50-chunk `N=1` decode (3,200 tok) `ΔPPL = +0.003%` (`Mean KLD = 0.00266`, `97.10%` top-1, zero directional bias; bit 10 `0x400` and bit 7 `0x080` measure `0.00000` KLD / `100.00%` top-1).
 2. **Non-Temporal Decode Streaming for Large `mul_mat` Matrices (`ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cpu/arch/x86/quants.c`, `LLAMA_NT_STREAM_MM=1`)**:
    - Enables non-temporal (`_MM_HINT_NTA`) weight streaming on decode (`nr1 <= 4`) for large weight matrices (`>= 4 MiB`, e.g., `lm_head` and large `Q8_0` attention projections) gated uniformly across all quantized dot kernels (`ggml_cpu_nt_stream_active`) so `LLAMA_NT_STREAM_MM=0` cleanly disables NTA across all quants and multi-token prefill (`nr1 > 4`) never suffers cache eviction, and widens `nr0 >= 32768` decode chunking to `chunk_size = 512`.
-   - Updated unified [`patches/llama-modchip-v3.2.patch`](patches/llama-modchip-v3.2.patch) cleanly onto `ggml-org/llama.cpp @ 46eb1742d` (`b12604`, `SHA256 = 23b45516877cb0e7acb87e6b9c1586e5d5b7e0b1e4b103ffa558c3fd36fa02c8`) — verified 156/156 `test-llama-archs` PASS (including `inkling2` & `inkling2_loop`) and 1,488/1,488 `test-backend-ops` (`MUL_MAT`, `MUL_MAT_ID`, `GET_ROWS`, `CPY`) PASS on both `-avx2` and `-avx512`.
+   - Updated unified [`patches/archive/llama-modchip-v3.2.patch`](patches/archive/llama-modchip-v3.2.patch) cleanly onto `ggml-org/llama.cpp @ 46eb1742d` (`b12604`, `SHA256 = 23b45516877cb0e7acb87e6b9c1586e5d5b7e0b1e4b103ffa558c3fd36fa02c8`) — verified 156/156 `test-llama-archs` PASS (including `inkling2` & `inkling2_loop`) and 1,488/1,488 `test-backend-ops` (`MUL_MAT`, `MUL_MAT_ID`, `GET_ROWS`, `CPY`) PASS on both `-avx2` and `-avx512`.
 3. **Community Runtime, KV-Cache & Gateway Hardening (PRs `#51`, `#53`–`#61`)**:
    - **`11.3×` Faster Python HARP-Cache Hashing & O(1) Radix Eviction (`kv_cache/fnv_accel.py`, `kv_cache/harp_cache.py`, PRs `#56`, `#59`, `#61`):** Native + batched FNV-1a hashing, O(1) radix tree parent tracking, direct LRU scanning, struct packing, full radix-depth collision eviction, and anonymous fallback `close()` guard (`#51`).
    - **Vectorized EAKV Quantizer (`kv_cache/eakv_quantizer.py`, PR `#55`):** Vectorized RoPE rotation, batched `Q4_0` quantization, and LUT unpacking.
@@ -182,7 +227,7 @@
 
 **Release Date:** November 2026  
 **Highlights:**
-1. **Upstream `llama.cpp @ 46eb1742d` (`b12604`) Rebase & Native `Inkling-2` Support ([`patches/llama-modchip-v3.2.patch`](patches/llama-modchip-v3.2.patch))**:
+1. **Upstream `llama.cpp @ 46eb1742d` (`b12604`) Rebase & Native `Inkling-2` Support ([`patches/archive/llama-modchip-v3.2.patch`](patches/archive/llama-modchip-v3.2.patch))**:
    - Rebased the unified engine patch cleanly onto `ggml-org/llama.cpp @ 46eb1742db6d2caec1bfa848c5702b1bdcc815e5` (`b12604`, `SHA256 = 43a090791e3d062be28106e65101418f644bb21c13feab681f4a471ce84419ab`; previous `v3.1` patch archived under `patches/archive/llama-modchip-v3.1.patch`).
    - Picks up native upstream `src/models/inkling2.cpp` (`Inkling-2`) and all `b12416..b12604` runtime improvements while preserving the **zero-collision `ggml` ABI (`41 = Q1_0`, `42 = Q2_0`, `43 = F8_E4M3` untouched; `44 = FRACTAL_64`, `45 = VQ3_64`)** — verified across all 38 tensor types in `test-quantize-fns`.
    - Pinned `46eb1742d` / `LLAMA_BUILD_NUMBER=12604` / `HF_UI_VERSION=b12604` across all four platform build scripts (`scripts/build_zen5_llama.sh`, `fedora/nemotron.sh`, `apple-silicon/build-dsv4-engine.sh`, `windows/build_patched_engine.ps1`).

@@ -142,6 +142,49 @@ class InklingLaunchProfileTest(unittest.TestCase):
             with self.subTest(memtotal_kb=memtotal_kb):
                 self.assertIn(f"-c {expected_context} -np 1", probe_command(memtotal_kb))
 
+    def test_unlimited_svg_deepseek2_ocr_launch_profile(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mmproj = os.path.join(tmpdir, "mmproj-Unlimited-SVG-F16.gguf")
+            open(mmproj, "wb").close()
+            svg_model = mc.GGUFModelInfo(
+                path=os.path.join(tmpdir, "Synchopate-Unlimited-SVG-MaxQ.gguf"),
+                filename="Synchopate-Unlimited-SVG-MaxQ.gguf",
+                file_size_gib=2.22,
+                arch="deepseek2-ocr",
+                name="Unlimited SVG",
+                block_count=12,
+                context_length=32768,
+                embedding_length=1280,
+                head_count=10,
+                attn_layers=12,
+                ssm_layers=0,
+                total_kv_heads=120,
+                key_length=128,
+                value_length=128,
+                kv_bytes_per_tok_fp16=61440,
+                kv_bytes_per_tok_q8q4=61440,
+                expert_count=64,
+                expert_used_count=6,
+                expert_shared_count=2,
+                expert_ffn_length=896,
+                expert_shared_ffn_length=1792,
+                expert_weights_norm=True,
+                expert_weights_scale=1.0,
+                effective_expert_units=8,
+                has_mtp=False,
+                ple_dim=0,
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                profile = mc.compute_modchip_profile(_hardware(16.0), svg_model)
+                cmd = mc.build_launch_command(profile, server_bin="/opt/llama-server", port=8789)
+            self.assertIn("-c 32768 -np 1", cmd)
+            self.assertIn("--flash-attn on", cmd)
+            self.assertIn("--cache-type-k f16 --cache-type-v f16", cmd)
+            self.assertIn("--jinja", cmd)
+            self.assertIn(f"--mmproj {mmproj}", cmd)
+            self.assertNotIn("--reasoning-format", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

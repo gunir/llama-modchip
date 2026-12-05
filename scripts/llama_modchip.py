@@ -341,8 +341,8 @@ def inspect_gguf(path: str) -> GGUFModelInfo:
         kv_bytes_fp16 = 2 * (key_length + value_length) * total_kv_heads
         # Qwen3.8 GQA uses symmetric Q8_0/Q8_0 KV cache (~1.0625 B/elem)
         kv_bytes_q8q4 = int(round(1.0625 * (key_length + value_length) * total_kv_heads))
-    elif arch.startswith("inkling2"):
-        # Inkling-2 retains native F16 KV cache (avoid Q4_0 V-cache drift)
+    elif arch.startswith("inkling2") or arch == "deepseek2-ocr":
+        # Inkling-2 and Unlimited-SVG (deepseek2-ocr) retain native F16 KV cache (exact coordinates / avoid Q4_0 V-cache drift)
         kv_bytes_fp16 = 2 * (key_length + value_length) * total_kv_heads
         kv_bytes_q8q4 = kv_bytes_fp16
     else:
@@ -1175,13 +1175,18 @@ def build_launch_command(
             ctx_target = min(ctx_target, 65536)
         else:
             ctx_target = min(ctx_target, 32768)
+    elif prof.model.arch == "deepseek2-ocr":
+        ctx_target = min(ctx_target, 32768)
+        ubatch = 2048
+        if prof.hw.ram_total_gib <= 12.0:
+            slot_save_dir = os.path.join(ws_dir, "cache")
     elif prof.hw.ram_total_gib <= 18.0:
         ctx_target = min(ctx_target, 32768)
         ubatch = 512
         slot_save_dir = os.path.join(ws_dir, "cache")
 
     load_mode = "mmap" if (platform.system() == "Darwin" or prof.model.arch == "qwen4exp") else "none"
-    fa_mode = "on" if (prof.model.arch == "qwen4exp" or prof.model.arch.startswith("inkling2")) else "auto"
+    fa_mode = "on" if (prof.model.arch in ("qwen4exp", "deepseek2-ocr") or prof.model.arch.startswith("inkling2")) else "auto"
     cmd_parts = [" ".join(env_parts)]
     if shutil.which("taskset") and prof.hw.taskset_mask:
         cmd_parts.append(f"taskset -c {prof.hw.taskset_mask}")
@@ -1194,7 +1199,7 @@ def build_launch_command(
         f"-cb -ub {ubatch} -b 2048 --flash-attn {fa_mode} --load-mode {load_mode}",
     ])
     if prof.use_eakv:
-        if prof.model.arch.startswith("inkling2"):
+        if prof.model.arch.startswith("inkling2") or prof.model.arch == "deepseek2-ocr":
             ctk, ctv = "f16", "f16"
         else:
             ctk = "q8_0"
@@ -1214,6 +1219,14 @@ def build_launch_command(
             cmd_parts.append(f"--mmproj {shlex.quote(mmproj_cand)}")
         if prof.model.is_qwen38_32gb:
             cmd_parts.append("--temp 0.6 --top-p 0.95 --top-k 20 --presence-penalty 0.2 --repeat-penalty 1.05")
+    elif prof.model.arch == "deepseek2-ocr":
+        cmd_parts.append("--jinja")
+        model_dir = os.path.dirname(os.path.abspath(prof.model.path))
+        for mm_name in ("mmproj-Unlimited-SVG-F16.gguf", "mmproj-Unlimited-SVG-BF16.gguf"):
+            mmproj_cand = os.path.join(model_dir, mm_name)
+            if os.path.isfile(mmproj_cand):
+                cmd_parts.append(f"--mmproj {shlex.quote(mmproj_cand)}")
+                break
     elif prof.model.arch.startswith("inkling2"):
         cmd_parts.append("--jinja --no-reasoning-preserve --ctx-checkpoints 64 --checkpoint-min-step 128")
         cmd_parts.append("--temp 0.6 --top-p 0.95 --top-k 50 --repeat-penalty 1.03 --repeat-last-n 64 --dry-multiplier 0.4 --dry-base 1.75 --dry-allowed-length 10")
@@ -1223,7 +1236,8 @@ def build_launch_command(
         cmd_parts.append("--spec-type routecrack2")
     elif prof.model.arch == "qwen4exp":
         cmd_parts.append("--spec-type none")
-    cmd_parts.append(f"--reasoning-format deepseek --reasoning-budget {reasoning_budget}")
+    if prof.model.arch != "deepseek2-ocr":
+        cmd_parts.append(f"--reasoning-format deepseek --reasoning-budget {reasoning_budget}")
     return " \\\n  ".join(cmd_parts)
 
 
@@ -1242,7 +1256,7 @@ def print_profile_report(prof: ModchipProfile) -> None:
     m = prof.model
     hw = prof.hw
     print("┌" + "─" * 98 + "┐")
-    print(f"│ {'llama-modchip v3.2.5 — CPU GGUF Hardware & Topology Profiler':<96} │")
+    print(f"│ {'llama-modchip v3.3.0 — CPU GGUF Hardware & Topology Profiler':<96} │")
     print("├" + "─" * 98 + "┤")
     print(f"│ [HARDWARE] CPU: {hw.cpu_model[:44]:<44} | CCDs: {hw.num_ccds}x{hw.l3_per_ccd_mb:.0f}MB L3 | RAM: {hw.ram_total_gib:.0f} GiB │")
     print(f"│ [ISA/THP]  Flags: {', '.join(hw.isa_flags):<42} | THP: {hw.thp_mode:<10} | Cores: {len(hw.physical_core_cpus):<6} │")
@@ -1412,7 +1426,7 @@ def run_ab_benchmark(prof: ModchipProfile, bench_bin: Optional[str] = None) -> i
     native_top_k = m.expert_used_count if m.is_moe else 0
 
     print("\n" + "=" * 100)
-    print(f" RUNNING 1-COMMAND A/B BENCHMARK: Stock Baseline vs. llama-modchip v3.2.5 ({m.filename})")
+    print(f" RUNNING 1-COMMAND A/B BENCHMARK: Stock Baseline vs. llama-modchip v3.3.0 ({m.filename})")
     print("=" * 100)
 
     # 1. Baseline (Stock FP16 KV, Native Top-K, No SWA, No SHM override)
@@ -1485,7 +1499,7 @@ def run_ab_benchmark(prof: ModchipProfile, bench_bin: Optional[str] = None) -> i
         print("| :--- | :---: | :---: | :--- |")
         print(f"| **Stock Baseline** | `{pp_a:.2f} tok/s` | `{tg_a:.2f} tok/s` | `Top-K={native_top_k or 'Dense'}`, `FP16 KV`, `No SWA` |")
         print(
-            f"| **`llama-modchip v3.2.5`** | **`{pp_b:.2f} tok/s` (`{pp_gain:+.1f}%`)** | "
+            f"| **`llama-modchip v3.3.0`** | **`{pp_b:.2f} tok/s` (`{pp_gain:+.1f}%`)** | "
             f"**`{tg_b:.2f} tok/s` (`{tg_gain:+.1f}%`)** | "
             f"`Top-K={prof.moe_top_k or native_top_k or 'Dense'}`, `SWA_STRIDE={prof.swa_stride}`, `L3_WIN={prof.l3_window}`, `{ctk.upper()}/{ctv.upper()}` |"
         )
@@ -1522,7 +1536,7 @@ def run_tui(prof: ModchipProfile, port: int = 8789) -> None:
             h, w = stdscr.getmaxyx()
             m = prof.model
             hw = prof.hw
-            stdscr.addstr(0, 0, f"=== llama-modchip v3.2.5 (Live SHM TUI) == Target: {m.filename} ==="[:w - 1], curses.A_BOLD)
+            stdscr.addstr(0, 0, f"=== llama-modchip v3.3.0 (Live SHM TUI) == Target: {m.filename} ==="[:w - 1], curses.A_BOLD)
             stdscr.addstr(1, 0, f"CPU: {hw.cpu_model} ({hw.num_ccds}x{hw.l3_per_ccd_mb:.0f}MB L3) | Arch: {m.arch_summary}"[:w - 1])
             stdscr.addstr(2, 0, "-" * min(w - 1, 96))
 
