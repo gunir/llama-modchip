@@ -1,6 +1,6 @@
 ---
 name: modchip-model
-description: "Add a new model to llama-modchip, as a selectable chat preset or as an unadvertised helper capability. Use when wiring a HuggingFace checkpoint or GGUF into ./modchip, install.sh and the release gates; when a model needs its own upstream llama.cpp patch and its conversion proven against an existing reference GGUF; or when a bake-off has to decide which artefact, template or parameter set ships."
+description: "Add a new model to llama-modchip, as a selectable chat preset, as an unadvertised helper capability, or as both when upstream already ships a preset for the model. Use when wiring a HuggingFace checkpoint or GGUF into ./modchip, install.sh and the release gates; when deciding whether the work is already upstream, measured on the flags upstream ships; when a model needs its own llama.cpp patch and its conversion proven against an existing reference GGUF; or when a bake-off has to decide which artefact, template or parameter set ships — and whether its verdict has the power to mean it."
 framework: "llama-modchip"
 trigger: add model, new model, helper model, bake-off, modchip preset
 ---
@@ -14,8 +14,8 @@ and the plan document is what lets you run them in order without re-deriving why
 
 ## Pick the branch first
 
-*Will a user select this model in `install.sh`, or will the agent call it as a tool?*
-Decide in phase 0 and write the answer in the plan; the branches disagree about
+*Will a user select this model in `install.sh`, will the agent call it as a tool, or
+**both**?* Decide in phase 0 and write the answer in the plan; the branches disagree about
 `release_manifest.json`, the model menu, the systemd units and every numeric doc sync,
 and discovering that after phase 8 means unwinding it.
 
@@ -28,17 +28,21 @@ and discovering that after phase 8 means unwinding it.
 | docs | prose section, no release-version literal | RAM-matrix row, RELEASE_NOTES, FAQ, ARCHITECTURE §3.N |
 | phases 2–5 | artefact story: channels, converter, pipeline, corpus | published shards, then PPL/KLD against reference logits |
 
+**Both** is a state, not a compromise: upstream ships the chat preset for the model your
+branch tool-wraps; the helper column governs **your diff**, their menu entry stays
+because upstream chose it, and their preset becomes phase 7's baseline arm.
+
 ## The ladder
 
 Phases tagged **(both)** apply whichever branch you picked; **(helper)** / **(fleet)**
 name the branch, and the other branch's counterpart follows in one clause. Do not start
-a phase whose input gate has not closed. Skim
-[`TRAPS.md`](TRAPS.md) first — most of the cost of a model addition is assumptions
-about the pinned runtime that the pinned runtime contradicts.
+a phase whose input gate has not closed. Skim [`TRAPS.md`](TRAPS.md) first — most of the
+cost of a model addition is assumptions the pinned runtime contradicts.
 
 **0. Plan (both).** Write `ARCHITECTURE_PLAN_<topic>.md` at the repo root: the branch
 answer, boundaries (each naming the invariant it protects), data flow, artefact
-lifecycle, the ordered step list, a failure-mode table, the open questions.
+lifecycle, the ordered step list, a failure-mode table, the open questions, plus the
+measured answer to *is this already upstream?*
 *Gate:* every step names the command that closes it; every boundary names the invariant
 it protects; questions answerable from the pinned source are answered **there**, so the
 run later spends no time relitigating them.
@@ -48,12 +52,13 @@ your patch, producing **two** binaries: patched and pristine baseline. Free-spac
 on the resolved build root before any write (the same check belongs on every later
 writer — see TRAPS: *Resources*).
 *Gate:* `git apply --check` passes on the pristine checkout; `grep -c '^@@'` equals the
-planned hunk count; the pristine binary exists, because it is the bake-off's baseline
-arm. *Feeds:* everything, and phase 7's "just use theirs" arm.
+planned hunk count; the pristine binary exists and is built with the flag block the
+published build ships (TRAPS: *upstream's shipped answer*), because it is the
+bake-off's baseline arm. *Feeds:* everything, and phase 7's "just use theirs" arm.
 
 **2. Artefacts (helper) / shards (fleet).** Fetch what you will compare against, as one
 **channel** per source with a distinct job: the channel that *ships* (your conversion),
-the channel that is the *baseline arm* (the community artefact on the pristine binary),
+the channel that is the *baseline arm* (their artefact on the pristine binary),
 and the channel that is a *value oracle* (used for numbers only, never executed). A
 fleet model has one channel — its published shards, at a pinned rev.
 Each channel is fetched by a tool that pins `sha256` **you measured yourself** and writes
@@ -92,27 +97,34 @@ go right. Phase 7 is worthless if the instrument is wrong (TRAPS: *The metric*).
 **one** place; the memory floor checked twice; heavy dependencies imported lazily;
 **provenance** read from the process's own log, not from the config you sent.
 *Gate:* a live server's log proves the configuration that actually loaded; every
-refusal path returns its code — `75` for a policy refusal, propagated verbatim by the
-CLI — with a message naming the command to run instead; two concurrent callers cannot
-be served each other's work.
+refusal path returns its contracted code verbatim, with a message naming the command to
+run instead; two concurrent callers cannot be served each other's work.
 
 **7a. The gate that decides — build it, and build its guards (both).** A harness with
 one **arm** per hypothesis: the shipping artefact, the same weights under the competing
-assumption, the community artefact on the pristine binary, mixed artefacts. **Tier-1**
-metrics block (a broken artefact disqualifies the arm); **Tier-2** metrics decide the
-margin. Ship rule = a **margin against the baseline**, never against a frozen number,
-and "fall back to theirs" is a verdict that passes. The preflight pin check and the
-profiler arch guard land **here**, before the run, because their whole job is to certify
-this measurement.
+assumption, their artefact on the pristine binary, mixed artefacts.
+**Tier-1** metrics block (a broken artefact disqualifies the arm); **Tier-2** metrics
+decide the margin. Statistical power is designed **here, before the run**: greedy CPU
+decoding is not reproducible per sample, so fix the image and repeat counts now — more
+**images** buy power, more repeats buy little. Ship rule = a **paired margin against
+the best baseline actually run** (per-image medians, bootstrap over images), never
+against a frozen number; "fall back to theirs" and "not resolved" are verdicts that
+pass (TRAPS: *Statistics*). The preflight pin check and the profiler's answer for the
+new arch land **here**, because their whole job is to certify this measurement.
 *Gate:* every arm's verdict is one of the named outcomes with its own exit code (`0`
-reserved for "ship ours", so the shell can branch on it); the pin/profiler guards fail
-loudly on a deliberately bad pin instead of skipping.
+reserved for "ship ours", so the shell can branch on it); `--repeats 1` marks the run
+`not decisive` and cannot ship; the pin/profiler guards fail loudly on a deliberately
+bad pin instead of skipping.
 
 **7b. Run it, record it (both).** Run the arms; commit
 `benchmarks/results/<model>_<topic>_v1.json` plus the generated report.
-*Gate:* the verdict command exits 0; the record carries per-arm provenance read from
-each arm's own server log, every binary/artefact sha, host roots stripped, and is
-rewritten after every sample so a crash costs minutes (`--resume` continues).
+*Gate:* the verdict command exits 0; the verdict names its n, its p, and both arms'
+**noise quant** (their own repeat spread) next to every delta; every arm's row carries
+the sha256 of the prepared raster it sent and the harness asserts the digests match —
+arms that differ in weights and flags, never in pixels; each repeat opens a fresh server
+session (TRAPS: *Statistics*); the record carries per-arm provenance read from each
+arm's own server log, every binary/artefact sha, host roots stripped, and is rewritten
+after every sample so a crash costs minutes (`--resume` continues).
 
 **8. Surfaces (both).** CLI subcommand; an agent-facing tool (MCP + published schema);
 a chat slash-command where the surface wants one; `install.sh --with-<family>` that
@@ -136,7 +148,8 @@ measurement that overruled it.
 *Gate:* `git add -A && python3 scripts/preflight_release_check.py --strict
 --run-cpp-tests` → the CI command, on a clean tree; and each plan-was-wrong entry cites
 the file:line or log line that proves it. Skipping this phase is how the next model
-pays the same tuition.
+pays the same tuition — and where superseded numbers die (this session's record retired
+90 t/s, 18868 MiB, 0.7952).
 
 ## Contracts that bind every phase
 
@@ -149,7 +162,8 @@ pays the same tuition.
   A wrapper that maps `75` to `0` turns a guard into decoration.
 - **Measured constants.** Every hard-coded number was measured by an agent who could
   have been wrong. Put the measurement in the constant's comment: what was run, what it
-  printed, which env var overrides it.
+  printed, which env var overrides it. When it is superseded, re-measure the gates
+  calibrated to it (TRAPS: *find the tensor*).
 
 ```python
 # 32*(32+1)+1 = 1057 LLM positions for one view: 1024 patches + 32 per-row
@@ -170,4 +184,4 @@ what exists).
 - [`INTEGRATION.md`](INTEGRATION.md) — per-branch touch lists with a proof per row, the
   invariants that must stay green, naming and layout.
 - [`TRAPS.md`](TRAPS.md) — assumption → reality → evidence, and the reusable lessons
-  (vacuous guard, absence-as-proof, lock discipline, agent-payload caps).
+  (vacuous guard, absence-as-proof, statistical power, lock discipline, payload caps).

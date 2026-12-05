@@ -6,8 +6,9 @@ Unlimited-SVG addition; the anchor text is what to grep.
 ## Which list applies
 
 The branch question and its consequences are decided in `SKILL.md` ("Pick the branch
-first"); the tables there are the single source of truth for what a branch may touch.
-Below are only the places to edit and the proof that each edit worked.
+first"); the table there is the single source of truth for what a branch may touch, and
+in the **both** state the helper list governs your diff — upstream's preset rows are
+upstream's. Below are only the places to edit and the proof that each edit worked.
 
 ## Helper — touch list
 
@@ -42,10 +43,10 @@ Each row: place → what goes there → the one-line proof.
    renumbers it.
 8. `scripts/llama_modchip.py` — recognise the new arch so the profiler does not choke.
    Keep any refusal out of the inspector (`--audit` dies over the whole fleet if
-   `inspect_gguf` exits) and put it in `main()` **as a return code** — and prefer *no*
-   arch-based refusal at all: if upstream ships the arch as a chat preset, a refusal in
-   our branch fires on legitimately-installed models and must be dropped (that is what
-   happened to the `deepseek2-ocr` refusal when upstream added `--preset unlimited-svg`).
+   `inspect_gguf` exits); if a refusal is genuinely needed it goes in `main()` **as a
+   return code**. In the **both** state there is no arch-based refusal at all — upstream
+   ships the arch as a chat preset, so the profiler profiles it (that is how the
+   `deepseek2-ocr` refusal died when upstream added `--preset unlimited-svg`).
    *Proof:* a test that writes a minimal synthetic GGUF header of the new arch —
    `inspect_gguf` raises nothing, and `main()` does what the merged contract promises
    (profile it, or refuse with the documented code) without a multi-GB artefact.

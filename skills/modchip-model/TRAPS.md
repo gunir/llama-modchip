@@ -2,8 +2,9 @@
 
 Each entry: the assumption you will arrive with → what the pinned runtime or the
 measurement said → where that is proved in this repo. Numbers are from the reference
-addition (Unlimited-SVG, `46eb1742d`, 8C/60 GiB host) — **the shape is the lesson, the
-value is not**. Re-measure the value for your model.
+addition (Unlimited-SVG, engine `017c3a785`/b12981, 8C/60 GiB host; the earlier
+`46eb1742d` pin survives inside entries as the *before* number) — **the shape is the
+lesson, the value is not**. Re-measure the value for your model.
 
 ## The pinned runtime contradicts the plan
 
@@ -12,6 +13,15 @@ value is not**. Re-measure the value for your model.
   Evidence: `scripts/start_svg_server.sh` header comment records what was replaced and
   why; `scripts/bench_unlimited_svg.py` maps a requested drafter name to the two the
   parser accepts, because the *plan's* name made the server refuse to start.
+- **Is this already upstream? Measure their shipped answer first.** While the helper
+  was in flight, upstream shipped a chat preset for the same model (merge `27ee4bd`) —
+  the third branch state, and the sharpest baseline. And their shipped answer is the
+  *portable* build: comparing against your optimised native binary measures your flags,
+  not their runtime — a `-march=znver5` build of the same source gave **3/12 malformed
+  SVGs and +50 % prompt-eval** against the `-march=skylake-avx512` block
+  `install.sh --prebuilt` ships, so the first head-to-head was superseded and re-run on
+  their block. Evidence: commit `d4fbe95`;
+  `benchmarks/results/unlimited_svg_upstream_vs_local_v2.json` (notes).
 - **GGUF key names.** Keys the plan invented (`general.source_repo`,
   `tokenizer.ggml.added_tokens`, `*.add_token_sep`) are silently dropped, not rejected —
   you get a file that loads and lies about its provenance. Use the real spellings
@@ -27,12 +37,13 @@ value is not**. Re-measure the value for your model.
   `LOG_INF`, filtered below `-lv 4`; the two facts you wanted to grep are on **separate**
   lines; and the tiling line is printed **only when `max_tiles > 0`**. The plan's
   instruction was "adjust the pattern to the real log line, not the check", and that is
-  what saved it. Evidence: `scripts/start_svg_server.sh:61-64`, `scripts/svg_helper.py`
+  what saved it. Evidence: `scripts/start_svg_server.sh:78-89`, `scripts/svg_helper.py`
   two-regex parse, `mtmd-model.cpp`'s conditional `preproc_tiles`.
 - **Vendor prompt templates invert your assumption.** The plan's "sft" arm was the
   *plain/passthrough* form — the vendor's own call site passes `sft_format='plain'`.
   Read the model file's formatting function, and make the template an **arm** rather
-  than a belief; the measurement settled it (0.795 vs 0.587).
+  than a belief; the source settled the label (`modeling_unlimitedsvg.py:741`) once the
+  single-sample v1 numbers that first "settled" it were superseded (docs §9).
 - **`llama-server` picks a random media marker per process** unless
   `LLAMA_MEDIA_MARKER` is set. Pin it, and read the effective value back from `/props`
   instead of assuming it.
@@ -70,23 +81,63 @@ value is not**. Re-measure the value for your model.
   correct word conversion at ~0.3 because a 1-px stroke offset on an 8-px glyph loses
   most of its area. Report per-sample numbers so a reader can see where the metric is
   harsh, and decide on the corpus mean, not the sample.
-- **Greedy CPU decoding is not bit-reproducible.** On one 8-thread CPU run, per-sample
-  `iou_ink` moved ±0.08 at `temperature 0` (threaded logit jitter). Hence: mean over the
-  corpus, margin against a live baseline arm, and never a ship rule that compares against
-  a frozen number. Measure the jitter for your model before you set the margin.
 - **Throughput projections are optimistic.** The plan's ~90–110 t/s measured ~55 t/s,
   and prompt evaluation on the big view was ~20–24 s per image — which changes the worst
   case from "annoying" to "a 20-minute stall", and therefore the timeout, the
   deadline-in-the-harness, and the default `max_tokens`.
 
+## Statistics: power is designed before the run
+
+- **Greedy CPU decoding is not reproducible per sample.** Assumption: `temperature 0`
+  makes one generation one measurement. Reality: same binary, same image, same session —
+  `iou_ink` 0.8818 then 0.4422; the worst within-arm swing measured is **0.46**, typical
+  0.1–0.3. Hence: a single-sample, single-run comparison is not evidence (the "+0.055"
+  this repo quoted evaporated under repeats); compare per-image **medians**, paired
+  across arms, with a one-sided bootstrap **over images**, and publish the **noise
+  quant** (each arm's own repeat spread) next to every delta; more **images** buy power,
+  more repeats buy little; and a repeat inside one live server session is an automatic
+  prefix-cache hit (prompt eval 21 s → 0.02 s) that measures nothing — every repeat gets
+  a fresh session. Evidence: plan §6.3a;
+  `benchmarks/results/unlimited_svg_preproc_gate_v2.json` (`noise_quant`); commits
+  `d4fbe95` (swing), `b1fee68` (paired rule), `cbbf701` (corpus 6 → 14, the resolution
+  fix).
+- **"Not resolved" is a verdict.** At 6 images the gate "shipped"; the same 14 images
+  said `SHIP_LOCAL` at 2 repeats (Δ +0.061, p = 0.032) and `FALLBACK_REF` at 3
+  (Δ +0.058, p = 0.058) — the gate must be able to refuse its own favourite, and the
+  ask is more images, not more repeats. Record the losses beside the wins: the 2048
+  single view wins charts/rings/text (+0.20/+0.26/+0.30 per-image median) and loses
+  coarse pixel art (−0.18/−0.21); the nearest-for-block-art resample hypothesis failed
+  its own decision rule, so that loss is intrinsic to the design, not a bug — `auto`
+  stayed opt-in and bicubic ships. Evidence:
+  `benchmarks/QUALITY_GATE_UNLIMITED_SVG.md` (verdict + sensitivity note), plan §12
+  v2-gate paragraph, docs §7 deviation 3.
+- **Do not chase quantisation for quality.** Upstream's own Q8 vs their MaxQ, same
+  pipeline: **−0.034 ± 0.066**, inside the noise quant. The levers were the view, the
+  mask and the tiles, not the bits — put the arms where the quality lives.
+  Evidence: `benchmarks/QUALITY_GATE_UPSTREAM_VS_LOCAL.md`,
+  `benchmarks/results/unlimited_svg_upstream_vs_local_v2.json`.
+
 ## Resources
 
 - **RAM arrives in two places.** Model+KV is charged at launch; the vision projector's
-  compute buffer is charged at the **first request** (on this host, RSS 4.8 → 23.4 GiB on
-  the first image). One gate at launch is not enough, and the re-check must skip itself
-  only when the process's RSS proves the buffer is already allocated — comparing against
+  compute buffer is charged at the **first request** (on this host: RSS 5.2 → 11.2 GiB on
+  the first image at the current pin, 23.4 GiB at the f32-mask pin — *find the tensor*
+  below). One gate at launch is not enough, and the re-check must skip itself only when
+  the process's RSS proves the buffer is already allocated — comparing against
   the *measured* size, not the overridable floor, or a raised floor turns a warm server
   into a false "not allocated yet".
+- **Find the tensor before optimising it.** We "knew" the 2048 view cost 18.9 GiB and
+  that `--flash-attn` would halve it. Measurement said: it is **one tensor** — the
+  decomposed relative-position mask that `ggml_repeat_4d` expands to
+  `heads × n² × dtype` — and FA was already on (`--flash-attn auto` resolves to enabled
+  on CPU, and a `q8_0` V-cache makes it mandatory: `off` refuses to start), so the flag
+  would have won nothing. The saving came from emitting that mask f16 *before* the
+  per-head repeat: CPU graph **18868 → 6436 MiB**, peak RSS **22.9 → 11.2 GiB**,
+  prompt-eval 17 % faster, quality unchanged. Two corollaries: read the head count and
+  dtype from the artefact (`clip.vision.sam.head_count` = **12**, not the 16 the cost
+  model carried), and re-measure every gate calibrated to a superseded number — the RAM
+  floors moved 26.0/18.5 → 13.0/7.0 GiB by re-measurement, not adjustment. Evidence:
+  commits `306a967`, `79010fe`; plan §12 correction paragraph; docs §5.
 - **`-lm mlock` does not mean mlocked.** With `ulimit -l` in the MiB the kernel refuses
   it and logs; the load *mode* is still what your arithmetic assumed. Verify the limit
   rather than trusting the flag.
@@ -108,7 +159,7 @@ value is not**. Re-measure the value for your model.
   lock file deadlocks a process against itself, so the launch sequence needed its own
   lock file. And take the lock before you inspect, not after: stop-test-then-kill raced
   a request between the check and the signal. Two overlapping starts used to leave an
-  orphaned ~23 GiB server whose pid file had been overwritten by the loser.
+  orphaned ~11 GiB server whose pid file had been overwritten by the loser.
 - **Never overwrite a pid file whose pid is alive.** Adopt the running server instead —
   but only after checking its **provenance**; a server carrying your alias but not your
   patch would otherwise run the whole session at the wrong resolution. If the log
@@ -134,6 +185,12 @@ value is not**. Re-measure the value for your model.
   + the measured values + the verification command + the test-count delta, so a
   regression in coverage is visible from `git log` alone. Deviations from the plan are
   named in the message.
+- **Adopt the cheap win from a competitor's work.** Upstream's baked content-array
+  `chat_template` was more correct than ours (ours rendered a Python repr for an array);
+  adopting it cost one template string + a renderer test, and the runtime prompt came
+  out identical (`--jinja` renders to the same vendor form, 1061 prompt tokens) — a fine
+  outcome: the artefact is now correct for other loaders, not just ours. Evidence:
+  commits `a95a719`, `40bbbfe`; docs §9 (`vendor` template).
 - **Agent-facing payloads are capped and scrubbed.** A tool result the size of an SVG is
   a context accident: return a small structural digest, never the body; strip control
   sequences; re-assert the byte cap **after** each degradation step (a shrink that does
