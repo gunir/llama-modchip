@@ -9,8 +9,9 @@
   },
   "converter": {
     "script": "scripts/convert_unlimited_svg.py",
-    "repo_rev": "79010fe73bb16b476dae4a36d2743dafb265ad2e",
+    "repo_rev": "a95a7194dd45dc4473ae3d92814ebddd9e22ec0e",
     "engine_patch": "patches/upstream/unlimited-svg-mtmd-v2.patch",
+    "chat_template": "vendor",
     "engine_commit": "017c3a785bf2118947b3593f5f7696d4225f0306",
     "pin_source": "verified_reproducible"
   },
@@ -19,8 +20,8 @@
       "files": [
         {
           "file": "Unlimited-SVG-Q8_0.gguf",
-          "bytes": 3126505888,
-          "sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c"
+          "bytes": 3126506208,
+          "sha256": "de96fc744bad8920a6365b04d0da661273d4a80f92bddc04c11f0cf013f7484b"
         },
         {
           "file": "mmproj-Unlimited-SVG-2048-F16.gguf",
