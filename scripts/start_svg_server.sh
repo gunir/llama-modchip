@@ -30,6 +30,22 @@
 #   SVG_CTX                  --ctx-size               (default: 32768)
 #   SVG_THREADS              --threads/--threads-batch(default: 4)
 #   SVG_SPEC_TYPE        --spec-type value          (default: none)
+#   SVG_FLASH_ATTN           --flash-attn value: auto|on|off (default: auto)
+#                            Measurement knob for the vision-attention mask.  On
+#                            the CPU build "auto" ALREADY resolves to enabled
+#                            (mtmd-subcontext.cpp:179-189 tries ENABLED and keeps
+#                            it if the backend has the op), so auto and on draw the
+#                            same graph; and "off" cannot even start with our argv,
+#                            because --cache-type-v q8_0 requires flash-attn.  The
+#                            12 GiB saving therefore does NOT come from this flag:
+#                            it comes from patches/upstream/unlimited-svg-mtmd-v2.patch
+#                            emitting the rel-pos mask as f16 before the per-head
+#                            repeat.  Default unset == today's argv byte-for-byte.
+#   SVG_JINJA                =1 appends --jinja so the GGUF's own chat_template is
+#                            rendered by the jinja engine (bake-off V_U/V_UM arms
+#                            measure upstream GGUFs that ship a REAL chat template;
+#                            the built-in mini-parser cannot render it).
+#                            Default unset == today's argv list byte-for-byte.
 #                              Plan §4.1 N13 / §6.2 decision 15 want the
 #                              drafter measured WITHOUT duplicating this flag
 #                              list: scripts/bench_unlimited_svg.py --drafter
@@ -168,7 +184,12 @@ ARGV+=(
     --threads "$THREADS"
     --threads-batch "$THREADS"
     --ubatch-size 512
-    --flash-attn auto
+    # N10 again (SVG_SPEC_TYPE pattern): default "auto" is the literal
+    # flag this script has always passed.  See the header: on CPU auto already
+    # resolves to enabled, and "off" is refused under -ctv q8_0.
+    # value this script has always passed (mtmd maps AUTO to the non-FA
+    # branch, i.e. the f32 decomposed-mask path).
+    --flash-attn "${SVG_FLASH_ATTN:-auto}"
     --cache-type-k q8_0
     --cache-type-v q8_0
     --samplers top_k,top_p,min_p,temperature
@@ -191,6 +212,14 @@ ARGV+=(
     --spec-type "${SVG_SPEC_TYPE:-none}"
     -lv 4
 )
+
+# Same SVG_SPEC_TYPE pattern (N10: ONE flag list, env-selected): the bake-off's
+# jinja arms (V_U/V_UM, upstream's shipped GGUFs) render the GGUF's baked
+# tokenizer.chat_template via --jinja.  Default OFF keeps the shipping argv list
+# byte-for-byte identical for every existing arm.
+if [[ "${SVG_JINJA:-0}" == "1" ]]; then
+    ARGV+=(--jinja)
+fi
 
 print_argv() { local a; for a in "${ARGV[@]}"; do printf '%s\n' "$a"; done; }
 

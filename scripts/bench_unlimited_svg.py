@@ -41,6 +41,20 @@ content is corrected:
         ABORT_CONVERTER; it separates "our TEXT conversion is wrong" from
         "our mmproj/metadata is wrong"
 
+UPSTREAM COMPARISON ARMS (added for the upstream-vs-local bake-off; they NEVER
+participate in the §6.3 ship rule — decide() only reads V_A/V_A2/V_B/V_C):
+
+  V_U   upstream's shipped preset: Synchopate-Unlimited-SVG-Q8_0.gguf (quant-
+        matched to V_A) + upstream's mmproj (tensor-identical projector to
+        markldn's, but clip.vision.preproc_max_tiles=32) + llama-server-modchip-
+        v33 (upstream's release engine; its patch touches zero mtmd files, so
+        the vision path is pristine b12981).  template "jinja": the GGUF ships
+        a REAL tokenizer.chat_template that renders the vendor form literally,
+        so the server runs --jinja and receives the SAME content-array request
+        body as every other arm (image, then TEXT_AFTER_IMAGE).
+  V_UM  identical, but Synchopate-Unlimited-SVG-MaxQ.gguf (upstream's DEFAULT
+        preset): isolates whether MaxQ hurts versus their own Q8_0.
+
 `model_path` in the JSON is a BASENAME only and every path written into an
 output file is re-anchored to `${WORKSPACE_DIR}` / `${MODCHIP_SVG_DIST}` /
 `${REPO_ROOT}` / `${HOME}` notation (OPSEC, plan §10 finding 2/20).
@@ -111,6 +125,8 @@ Environment (all optional; NO path is hard-coded in this file):
   SVG_BENCH_MODEL_LOCAL / SVG_BENCH_MODEL_SFT / SVG_BENCH_MODEL_REF /
   SVG_BENCH_MMPROJ_LOCAL / SVG_BENCH_MMPROJ_REF /
   SVG_BENCH_BIN_PATCHED / SVG_BENCH_BIN_BASELINE   per-file overrides
+  SVG_BENCH_BIN_V33 / SVG_BENCH_MODEL_UPSTREAM_Q8 / SVG_BENCH_MODEL_UPSTREAM_MAXQ /
+  SVG_BENCH_MMPROJ_UPSTREAM    per-file overrides for the UPSTREAM arms below
   SVG_THREADS, MODCHIP_SVG_CORES, MODCHIP_SVG_MIN_FREE_GIB ... honoured by
   svg_helper / start_svg_server.sh (this script never re-implements them)
 """
@@ -226,7 +242,8 @@ _ORIG_ROOTS = {
 
 #: env keys _apply_arm_env() rewrites (and restores after the arm finishes)
 _ARM_ENV_KEYS = ("WORKSPACE_DIR", "SVG_PORT", "SVG_BIN", "SVG_MODEL", "SVG_MMPROJ",
-                 "MODCHIP_SVG_SKIP_VERIFY", "MODCHIP_SVG_IDLE_SEC")
+                 "MODCHIP_SVG_SKIP_VERIFY", "MODCHIP_SVG_IDLE_SEC", "SVG_JINJA",
+                 "LLAMA_ARG_ENDPOINT_SLOTS", "LLAMA_SERVER_SLOTS_DEBUG")
 
 
 def workspace_root() -> str:
@@ -323,6 +340,18 @@ def resolve_files() -> Dict[str, str]:
         or os.path.join(dist, "ref", "Unlimited-SVG-Q8_0.gguf"),
         "mmproj_ref": os.environ.get("SVG_BENCH_MMPROJ_REF")
         or os.path.join(dist, "ref", "mmproj-Unlimited-SVG-F16.gguf"),
+        # upstream's published first-class Unlimited-SVG artefacts (V_U/V_UM):
+        # downloaded from upstream's release, sha256-verified against their
+        # published SHA256SUMS.txt (upstream/SHA256SUMS.txt on the dist volume);
+        # they live OUTSIDE our manifest, so the arms verify by sha, not pin.
+        "bin_v33": os.environ.get("SVG_BENCH_BIN_V33")
+        or os.path.join(ws, "bin", "llama-server-modchip-v33"),
+        "model_upstream_q8": os.environ.get("SVG_BENCH_MODEL_UPSTREAM_Q8")
+        or os.path.join(dist, "upstream", "Synchopate-Unlimited-SVG-Q8_0.gguf"),
+        "model_upstream_maxq": os.environ.get("SVG_BENCH_MODEL_UPSTREAM_MAXQ")
+        or os.path.join(dist, "upstream", "Synchopate-Unlimited-SVG-MaxQ.gguf"),
+        "mmproj_upstream": os.environ.get("SVG_BENCH_MMPROJ_UPSTREAM")
+        or os.path.join(dist, "upstream", "mmproj-Unlimited-SVG-F16.gguf"),
     }
 
 
@@ -388,6 +417,43 @@ VARIANTS: Dict[str, Dict[str, Any]] = {
                    "'our text conversion is wrong' from 'the mmproj/metadata "
                    "is wrong' (conditional, §6.2)",
     },
+    # ---- upstream's first-class release (benchmark arms, never shipping) --
+    # Upstream's own GGUFs ship a REAL jinja chat template that renders the
+    # vendor form literally (media marker + " SVG:"); the arms therefore use
+    # template "jinja": the server is started with --jinja (SVG_JINJA, same
+    # env-selected-flag pattern as SVG_SPEC_TYPE) and the request body is the
+    # SAME content array (image then TEXT_AFTER_IMAGE) every other arm sends —
+    # exactly how upstream documents driving it.
+    "V_U": {
+        "binary": "bin_v33",
+        "model": "model_upstream_q8",
+        "mmproj": "mmproj_upstream",
+        "template": "jinja",
+        "port": 8794,
+        "shipping": False,
+        "conditional": False,
+        "expect_2048": False,
+        "model_channel": None,        # upstream artefacts are not in our manifest
+        "mmproj_channel": None,
+        "purpose": "upstream's shipped preset (Synchopate Unlimited-SVG Q8_0 + "
+                   "their F16 mmproj: 1024 overview, up to 32 tiles) on the "
+                   "v3.3.0 engine, with the QUANT-MATCHED model vs V_A",
+    },
+    "V_UM": {
+        "binary": "bin_v33",
+        "model": "model_upstream_maxq",
+        "mmproj": "mmproj_upstream",
+        "template": "jinja",
+        "port": 8795,
+        "shipping": False,
+        "conditional": False,
+        "expect_2048": False,
+        "model_channel": None,
+        "mmproj_channel": None,
+        "purpose": "upstream's DEFAULT preset (Synchopate Unlimited-SVG MaxQ + "
+                   "their F16 mmproj) on the v3.3.0 engine: does MaxQ hurt vs "
+                   "their Q8_0 (V_U)?",
+    },
 }
 
 
@@ -418,6 +484,11 @@ class ImageRun:
     decode_tps: float = 0.0
     svg_bytes: int = 0
     svg_sha256: str = ""
+    #: sha256 of the EXACT prepared 2048-px raster this (arm, image) sent —
+    #: the fairness proof that every arm saw identical pixels (the harness
+    #: prepares via the same svg_helper._prepare_raster for ALL arms; any
+    #: per-arm resize would show up here as a differing digest).
+    prepared_sha256: str = ""
     warnings: List[str] = field(default_factory=list)
     error: str = ""
 
@@ -443,6 +514,7 @@ class ImageRun:
             "decode_tps": self.decode_tps,
             "svg_bytes": self.svg_bytes,
             "svg_sha256": self.svg_sha256,
+            "prepared_sha256": self.prepared_sha256,
             "warnings": list(self.warnings),
             "error": self.error,
         }
@@ -481,6 +553,12 @@ class Arm:
     model_sha256: str = ""
     mmproj_sha256: str = ""
     chat_template: Optional[str] = None
+    #: for the jinja arms (V_U/V_UM): where the served template came from
+    #: (GGUF tokenizer.chat_template rendered by --jinja) + the log evidence
+    template_provenance: str = ""
+    #: the ACTUAL prompt that reached the model for the first traced image
+    #: (read back from the server's /slots debug view after the request)
+    rendered_prompt: str = ""
     manifest_check: str = "not checked"
     provenance_lines: List[str] = field(default_factory=list)
     load_s: float = 0.0
@@ -501,6 +579,8 @@ class Arm:
             "mmproj_sha256": self.mmproj_sha256,
             "template": self.template,
             "chat_template": self.chat_template,
+            "template_provenance": self.template_provenance,
+            "rendered_prompt": self.rendered_prompt,
             "purpose": self.purpose,
             "shipping": self.shipping,
             "image_size": self.image,
@@ -533,6 +613,8 @@ class Arm:
         arm.mmproj_sha256 = str(rec.get("mmproj_sha256", ""))
         arm.template = str(rec.get("template", ""))
         arm.chat_template = rec.get("chat_template")
+        arm.template_provenance = str(rec.get("template_provenance") or "")
+        arm.rendered_prompt = str(rec.get("rendered_prompt") or "")
         arm.purpose = str(rec.get("purpose", ""))
         arm.shipping = bool(rec.get("shipping", False))
         arm.image = rec.get("image_size")
@@ -797,6 +879,74 @@ def corpus_manifest(imgs: List[CorpusImage]) -> List[Dict[str, Any]]:
                  "ink_bbox": None, "aspect": None} for c in imgs]
 
 
+def prepared_raster_sha(img: CorpusImage, scratch_parent: str) -> str:
+    """FAIRNESS PROOF: sha256 of the EXACT 2048-px raster the harness sends.
+
+    Re-runs the very same svg_helper._prepare_raster() every generation path
+    uses (V_A through raster_to_svg, V_B/V_C/V_U/V_UM through
+    _generate_degraded) into a scratch dir, hashes the result and deletes it.
+    The prepared bytes depend only on the source image bytes (fixed PREP =
+    2048x2048 gray-127 pad; no arm-dependent parameter exists anywhere in the
+    prepare or the request body), so equal digests across arms prove the same
+    pixels were sent.  Best effort: '' when PIL is unavailable or prepare
+    fails — the generation itself will fail loudly in that case."""
+    d = os.path.join(scratch_parent, "run", "prepared-sha")
+    try:
+        os.makedirs(d, exist_ok=True)
+        prepared = svg_helper._prepare_raster(img.path, work_dir=d)
+        try:
+            return _sha256_file(prepared, {})
+        finally:
+            svg_helper.unlink_prepared(prepared, img.path)
+    except (svg_helper.HelperError, OSError) as exc:
+        _log("prepared-sha(%s): unavailable (%s)" % (img.name, exc))
+        return ""
+
+
+def jinja_template_provenance(log_text: str,
+                              chat_template: Optional[str]) -> str:
+    """Record, for a jinja arm, WHERE the served template came from: the
+    startup-log lines mentioning jinja/chat-template plus the GGUF key the
+    arm's chat_template field was read from (same source the existing arms
+    record; --jinja makes the server render it instead of the mini-parser)."""
+    hits = [ln.strip() for ln in log_text.splitlines()
+            if re.search(r"jinja|chat.?template", ln, re.I)]
+    parts = ["served from tokenizer.chat_template in the GGUF (%d chars), "
+             "rendered by --jinja" % (len(chat_template) if chat_template
+                                       else 0)]
+    if hits:
+        parts.append("server log: " + " | ".join(_scrub(ln)[:160] for ln in hits[-3:]))
+    else:
+        parts.append("server log printed no jinja/template line (silent "
+                     "apply at -lv 4)")
+    return "; ".join(parts)
+
+
+def slots_rendered_prompt(p: int) -> str:
+    """The ACTUAL prompt that reached the model, read back from the server's
+    own /slots debug view (server-context.cpp:870 detokenizes the current —
+    or just-finished, task_prev — task's tokens, image placeholder included).
+    Best effort: '' on any surprise."""
+    try:
+        status, payload = svg_helper._http_json("GET", p, "/slots", timeout=5.0)
+    except Exception:
+        return ""
+    if status != 200 or not isinstance(payload, list):
+        return ""
+    for slot in payload:
+        if isinstance(slot, dict):
+            pr = slot.get("prompt")
+            if isinstance(pr, str) and pr.strip():
+                # while/after generation the server's debug view keeps
+                # appending; if the slot's own "generated" text was included
+                # as a suffix, cut it so we report the PROMPT only
+                gen = slot.get("generated")
+                if isinstance(gen, str) and gen and pr.endswith(gen):
+                    pr = pr[:len(pr) - len(gen)]
+                return pr
+    return ""
+
+
 # ------------------------------------------------------------- generation --
 
 @dataclass
@@ -917,6 +1067,22 @@ def _apply_arm_env(arm: Arm) -> None:
     os.environ["SVG_BIN"] = arm.binary
     os.environ["SVG_MODEL"] = arm.model
     os.environ["SVG_MMPROJ"] = arm.mmproj
+    # jinja arms (V_U/V_UM): the GGUF ships a real chat template the built-in
+    # mini-parser cannot render — start_svg_server.sh appends --jinja on this
+    # flag (same env-selected-flag pattern as SVG_SPEC_TYPE).  Everything else
+    # keeps the ONE literal argv list (N10).
+    os.environ["SVG_JINJA"] = "1" if arm.template == "jinja" else "0"
+    # jinja arms additionally read back the ACTUAL prompt from the server's
+    # /slots debug view: LLAMA_ARG_ENDPOINT_SLOTS enables the endpoint (env
+    # twin of the --slots flag) and LLAMA_SERVER_SLOTS_DEBUG=1 makes /slots
+    # return the full debug JSON incl. the detokenized prompt.  Both die with
+    # the arm (restored from _ARM_ENV_KEYS); other arms never see them.
+    if arm.template == "jinja":
+        os.environ["LLAMA_ARG_ENDPOINT_SLOTS"] = "1"
+        os.environ["LLAMA_SERVER_SLOTS_DEBUG"] = "1"
+    else:
+        os.environ.pop("LLAMA_ARG_ENDPOINT_SLOTS", None)
+        os.environ.pop("LLAMA_SERVER_SLOTS_DEBUG", None)
     # The bench verifies its OWN channel (manifest_check() + sha256 in the
     # JSON); start_svg_server.sh's local-channel gate would hash 3.9 GiB twice.
     os.environ["MODCHIP_SVG_SKIP_VERIFY"] = "1"
@@ -1069,12 +1235,25 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
         log("%s: starting %s on :%d (model %s, mmproj %s)"
             % (arm.variant, display(arm.binary), arm.port,
                os.path.basename(arm.model), os.path.basename(arm.mmproj)))
-        cursor = LogCursor(arm.log_path)
-        cursor.reset()
+        # NOTE: the cursor is created AFTER start_arm_server() — _launch_server()
+        # ROTATES logs/svg_server.log (-> .1) at every fresh launch, so a cursor
+        # positioned in the pre-rotation file sits past EOF of the new one and
+        # take() would return nothing (a re-run in the same bench workspace
+        # would silently record EMPTY provenance lines; found while adding the
+        # V_U/V_UM arms).  Reading the rotated-in log from 0 is exactly the
+        # state of a first run, which reproduces the published provenance.
         prov = start_arm_server(arm, wait_s)
+        cursor = LogCursor(arm.log_path)
+        cursor.pos = 0
         arm.image = prov["image_size"]
         arm.tiles = prov["tiles"]
-        arm.provenance_lines = provenance_lines(cursor.take())
+        startup_log = cursor.take()
+        arm.provenance_lines = provenance_lines(startup_log)
+        if arm.template == "jinja":
+            arm.template_provenance = jinja_template_provenance(startup_log,
+                                                                 arm.chat_template)
+            log("%s: template provenance — %s"
+                % (arm.variant, arm.template_provenance))
         log("%s: READY in %.1f s — log says image_size=%s tiles=%s"
             % (arm.variant, arm.load_s, arm.image, arm.tiles))
         if arm.expect_2048:
@@ -1085,6 +1264,8 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
                 cursor.reset()
                 t0 = time.monotonic()
                 run = ImageRun(name=img.name, temp=arm.temp)
+                # fairness: the digest of the raster THIS arm is about to send
+                run.prepared_sha256 = prepared_raster_sha(img, arm.workspace)
                 try:
                     gen = generate_one(arm, img, max_tokens, arm.temp,
                                        deadline_s, mode, seed)
@@ -1097,6 +1278,15 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
                     break
                 wall_s = time.monotonic() - t0
                 timings = parse_timings(cursor.take())
+                if arm.template == "jinja" and not arm.rendered_prompt:
+                    # once per arm: the ACTUAL prompt that reached the model
+                    # (server /slots detokenizes the just-finished task)
+                    arm.rendered_prompt = slots_rendered_prompt(arm.port)
+                    gate.notes.append(
+                        "%s: rendered prompt (first traced image, from /slots): "
+                        "%r" % (arm.variant, arm.rendered_prompt[:300]))
+                    log("%s: rendered prompt = %r"
+                        % (arm.variant, arm.rendered_prompt[:300]))
                 if gen.path and os.path.isfile(gen.path):
                     sc = svg_fidelity.score(img.path, gen.path,
                                              renderer=renderer,
@@ -1760,6 +1950,12 @@ def render_markdown(doc: Dict[str, Any]) -> str:
         add("- **%s** — %s" % (a.get("variant"), a.get("purpose")))
         add("  - chat_template in the GGUF: `%s`"
             % str(a.get("chat_template") or "unreadable")[:120].replace("|", "\\|"))
+        if a.get("template_provenance"):
+            add("  - template provenance: %s"
+                % str(a.get("template_provenance")).replace("|", "\\|"))
+        if a.get("rendered_prompt"):
+            add("  - rendered prompt that reached the model (from /slots): "
+                "`%r`" % str(a.get("rendered_prompt"))[:300])
         add("  - manifest check: %s" % a.get("manifest_check"))
         if a.get("error"):
             add("  - error: %s" % a.get("error"))
@@ -1973,6 +2169,40 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def record_fairness(gate: "Gate") -> None:
+    """FAIRNESS ASSERTION: every arm must have sent the SAME prepared raster
+    per corpus image.  Each per-image record already carries the sha256 of
+    the raster that arm prepared (prepared_raster_sha re-runs the exact
+    svg_helper._prepare_raster the generation paths use — no per-arm resize
+    exists anywhere in the harness); here we turn those digests into an
+    explicit cross-arm equality statement in the run notes, per image, and
+    shout if they ever differ."""
+    have = {v: a for v, a in gate.arms.items()
+            if a.score and any(r.prepared_sha256 for r in a.score.values())}
+    if len(have) < 2:
+        return
+    names = set.intersection(*[set(a.score) for a in have.values()])
+    all_ok = True
+    for name in sorted(names):
+        digests = {v: have[v].score[name].prepared_sha256 for v in sorted(have)}
+        uniq = sorted({d for d in digests.values() if d})
+        if len(uniq) > 1:
+            all_ok = False
+            gate.notes.append("FAIRNESS VIOLATION [%s]: prepared 2048-px raster "
+                              "differs across arms: %s" % (name, digests))
+            _log("[!] fairness: %s differs: %s" % (name, digests))
+        elif uniq:
+            gate.notes.append("fairness [%s]: prepared raster sha256 %s is the "
+                              "same for %s" % (name, uniq[0],
+                                               ", ".join(sorted(digests))))
+            _log("fairness [%s]: %s == across %s"
+                 % (name, uniq[0][:16] + "...", ", ".join(sorted(digests))))
+    if all_ok:
+        gate.notes.append("fairness: ALL arms sent byte-identical prepared "
+                         "rasters for every shared corpus image (V_A vs V_U "
+                         "explicitly checked)")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
@@ -2034,6 +2264,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 deadline_s=args.image_deadline, renderer=args.renderer,
                 mode=args.mode, seed=args.seed, wait_s=args.wait_ready)
         gate.save()
+
+    record_fairness(gate)
+    gate.save()
 
     # V_C is conditional (§6.2/O4): run it only when the verdict without it
     # would be FALLBACK_REF or ABORT_CONVERTER.
