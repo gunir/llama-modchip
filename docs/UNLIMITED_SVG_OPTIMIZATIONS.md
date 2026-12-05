@@ -1,11 +1,13 @@
 # Unlimited-SVG (`baidu/Unlimited-SVG`) — Raster→Vector Helper Guide
 
-> **Back to:** [Main Overview (`README.md`)](../README.md) · [Technical Paper (`ARCHITECTURE.md`)](../ARCHITECTURE.md) · [Quality Gate (`benchmarks/QUALITY_GATE_UNLIMITED_SVG.md`)](../benchmarks/QUALITY_GATE_UNLIMITED_SVG.md) · [Plan (`ARCHITECTURE_PLAN_unlimited-svg-helper.md`)](../ARCHITECTURE_PLAN_unlimited-svg-helper.md) · [Release Procedure (`docs/RELEASE_PROCEDURE.md`)](RELEASE_PROCEDURE.md)
+> **Back to:** [Main Overview](../README.md) · [Technical Paper](../ARCHITECTURE.md) · [Quality Gate](../benchmarks/QUALITY_GATE_UNLIMITED_SVG.md) · Release Procedure (`docs/RELEASE_PROCEDURE.md`)
+> *(`ARCHITECTURE_PLAN_unlimited-svg-helper.md`, the 93 KB design plan this guide was
+> written against, is archived in `.scratch/` and no longer published — where the text
+> below cites "plan §N / F-number / N-number", that is its section numbering.)*
 
 Everything below was written from the **code and the measurements on this host**,
 not from the plan's prose. Where the plan (F-numbers refer to
-[`ARCHITECTURE_PLAN_unlimited-svg-helper.md`](../ARCHITECTURE_PLAN_unlimited-svg-helper.md)
-§1) was corrected in flight, the correction is stated where it matters. Paths use
+`ARCHITECTURE_PLAN_unlimited-svg-helper.md` §1) was corrected in flight, the correction is stated where it matters. Paths use
 `${WORKSPACE_DIR}` / `${MODCHIP_SVG_DIST}` / `${BUILD_ROOT}` notation; no absolute
 host path is part of this design.
 
@@ -478,10 +480,17 @@ an agent transcript cannot inject the gateway's DSML/tool literals
 Three surfaces, one core:
 
 ```bash
-# 1. CLI — one JSON envelope on stdout
+# 1. CLI — ONE command, one JSON envelope on stdout (no --json flag to remember)
 ./modchip svg install                    # sha-verified weights → ${WORKSPACE_DIR}/models/svg
-./modchip svg run icon.png --json        # → {"ok":true,"path":"…svg","digest":{…},…}
+./modchip svg run icon.png -o icon.svg   # → {"ok":true,"path":…,"preview":…,"digest":{…}}
 ./modchip svg digest some.svg            # digest of an existing file, no GPU/server needed
+
+# The input is anything the caller has: a raster, an http(s) URL, an existing
+# .svg (re-traced into simplified hand-drawn paths) or text:<glyph> for an
+# emoji/word. All of them are normalised to a centred raster under run/inbox/
+# (MODCHIP_SVG_SVG_INPUT_PX, rsvg-convert). Every run also writes <out>.png:
+# [source | trace] side by side. LOOK at that, or have a subagent describe it —
+# reading the .svg costs ~900 tokens and proves nothing about the pixels.
 
 # 2. MCP stdio server — add to any MCP-capable agent
 {"mcpServers": {"raster-to-svg": {"command": "python3",

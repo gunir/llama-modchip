@@ -645,7 +645,8 @@ cmd_svg() {
             echo -e "  start [--wait S]    Start the helper server (identity + RAM gate + 2048/0-tile provenance)"
             echo -e "  stop [--force]        Stop the helper; refuses while an agent holds run/svg_server.lock"
             echo -e "  status                Print helper lifecycle state + provenance"
-            echo -e "  run <image> [args]    Trace one raster → SVG  (e.g. ./modchip svg run icon.png --json)"
+            echo -e "  run <input> [args]    Trace raster | URL | .svg | text:<glyph> → SVG (+ <out>.png preview); one JSON envelope on stdout"
+            echo -e "                        e.g. ./modchip svg run https://host/logo.svg -o logo.svg --mode icon"
             echo -e "  digest <svg>          Print the ≤1.5 KB structural digest of an .svg (never the body)"
             ;;
         *)

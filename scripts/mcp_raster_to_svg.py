@@ -85,9 +85,11 @@ def _max_inline_bytes() -> int:
 TOOL: Dict[str, Any] = {
     "name": "raster_to_svg",
     "description": (
-        "Trace a raster image into an editable SVG file using the local "
+        "Trace an image into an editable SVG file using the local "
         "Unlimited-SVG model. Returns a path + structural digest, never the "
-        "SVG body. Edit the file at result.path to polish."
+        "SVG body. Edit the file at result.path to polish; to check the "
+        "result, look at result.preview (a PNG sheet) or have a subagent "
+        "describe it - never read the .svg source into context."
     ),
     "inputSchema": {
         "type": "object",
@@ -95,8 +97,13 @@ TOOL: Dict[str, Any] = {
             "image_path": {
                 "type": "string",
                 "description": (
-                    "Raster to trace (png/jpg/webp). Read from disk; the "
-                    "helper pads it to the model's 2048x2048 single view."),
+                    "What to trace: a raster (png/jpg/webp/gif/bmp), an "
+                    "http(s):// URL, an existing .svg (re-traced: simplified "
+                    "hand-drawn paths), or text:<glyph> for an emoji/word "
+                    "(rendered via pango). Non-raster inputs are normalised "
+                    "into ${WORKSPACE_DIR}/run/inbox/ and named as `source`. "
+                    "The helper pads the raster to the model's 2048x2048 "
+                    "single view."),
             },
             "out_path": {
                 "type": "string",

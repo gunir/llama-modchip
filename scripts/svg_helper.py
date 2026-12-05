@@ -52,6 +52,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -150,6 +151,31 @@ IDLE_SEC_DEFAULT = 300
 
 #: hard cap on the base64 request body (plan §8 row "2048^2 photo body size").
 MAX_IMAGE_BYTES = 64 << 20
+
+# ---- input normalisation + verification artefact (the "one command" API) ---
+# `run <input>` takes whatever the caller actually HAS: a local raster, a URL,
+# an existing .svg (re-tracing a finished SVG is how you get a hand-drawn /
+# simplified version of it), or `text:`<glyph> to trace an emoji/letter.
+URL_RE = re.compile(r"^https?://", re.I)
+TEXT_PREFIX = "text:"
+INPUT_RASTER_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+                     ".tif", ".tiff", ".ppm", ".pgm")
+DOWNLOAD_TIMEOUT_S = 30.0
+
+#: SVG -> PNG renderer, used for `.svg`/`text:` inputs and for the preview.
+#: rsvg-convert (librsvg, pango) is what this host has and what the gio-icon
+#: skill already requires; MODCHIP_SVG_RSVG overrides (e.g. a resvg binary).
+RSVG_ENV = "MODCHIP_SVG_RSVG"
+
+#: rasterise an input SVG this wide before padding (env override:
+#: MODCHIP_SVG_SVG_INPUT_PX).  1024 keeps the antialiasing scale of a normal
+#: icon sheet while staying well under the 2048 view the model pads into.
+SVG_INPUT_PX_DEFAULT = 1024
+
+#: side-by-side PNG next to the output (env override: MODCHIP_SVG_PREVIEW).
+#: "both" = [source | trace], "trace" = the trace alone, "off" = no PNG.
+PREVIEW_MODE_DEFAULT = "both"
+PREVIEW_PX_DEFAULT = 512
 
 #: identity: --alias from scripts/start_svg_server.sh; assert_server_identity()
 #: refuses anything else (a /health 200 is NOT identity, plan §8).
@@ -1299,6 +1325,239 @@ def unlink_prepared(prepared: str, source: str = "") -> None:
         pass  # best effort: never mask the generation result
 
 
+# ------------------------------------------------- input normalisation ------
+
+def rsvg_bin() -> str:
+    return os.environ.get(RSVG_ENV) or shutil.which("rsvg-convert") or ""
+
+
+def svg_input_px() -> int:
+    return int(os.environ.get("MODCHIP_SVG_SVG_INPUT_PX") or SVG_INPUT_PX_DEFAULT)
+
+
+def inbox_dir() -> str:
+    """Downloaded / rendered intermediates (gitignored, inside WORKSPACE_DIR)."""
+    p = os.path.join(pid_dir(), "inbox")
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def _rsvg_convert(svg_path: str, png_path: str, width: int, bg: str = "") -> str:
+    """rsvg-convert --format=png -w <width> (height stays proportional).
+    `bg` (e.g. "white") flattens transparency; without it rsvg keeps the alpha.
+    Raises HelperError(1) with the one line the agent needs to fix it."""
+    binp = rsvg_bin()
+    if not binp:
+        raise HelperError("no SVG renderer: install librsvg2-bin (rsvg-convert) "
+                          "or set %s" % RSVG_ENV, 1)
+    cmd = [binp, "--format=png"]
+    if bg:
+        cmd += ["-b", bg]
+    cmd += ["-w", str(int(width)), svg_path, "-o", png_path]
+    try:
+        subprocess.run(cmd, check=True, timeout=120,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        raise HelperError("rsvg-convert failed: %s" % (
+            (exc.stderr or b"").decode("utf-8", "replace").strip()[:160]), 1)
+    except subprocess.TimeoutExpired:
+        raise HelperError("rsvg-convert timed out on %s" % svg_path, 1)
+    if not os.path.isfile(png_path) or os.path.getsize(png_path) == 0:
+        raise HelperError("rsvg-convert produced nothing for %s" % svg_path, 1)
+    return png_path
+
+
+def _is_svg(path: str) -> bool:
+    if path.lower().endswith(".svg"):
+        return True
+    try:
+        with open(path, "rb") as f:
+            return b"<svg" in f.read(4096).lstrip(b"\xef\xbb\xbf").lstrip()
+    except OSError:
+        return False
+
+
+#: largest font-size pango still draws a CBDT/CBLC colour emoji at (measured on
+#: this host: ink 158 px @136, 233 @200, 297 @256, 372 @320, NOTHING @512+).
+#: Anything bigger silently renders blank, which the model then traces as if it
+#: were there — see _center_content's blank guard.
+TEXT_FONT_PX = 300
+
+
+def _text_document(text: str, font_px: int = TEXT_FONT_PX) -> Tuple[str, int]:
+    """Wrap a glyph/word in an SVG so pango resolves it; escaping is XML, never
+    shell.  Returns (path, canvas width in px).
+
+    MONOCHROME by measurement: this librsvg (2.63.4) resolves `Noto Color Emoji`
+    but rasterises the CBDT layer as a grey glyph (13-15 distinct colours, all
+    R==G==B at font-size 136/200/300), so `text:` gives you a MARK, not a colour
+    emoji.  Colour comes from an input that already has it (a .png/.svg).
+
+    The canvas is the text's natural size, NOT the model's: the caller crops to
+    the ink and re-centres, which is what makes a 136-px emoji bitmap and a
+    five-letter word both end up as one well-framed subject."""
+    esc = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    w = max(1024, int(len(text) * font_px * 0.62))
+    h = int(font_px * 2)
+    # pango draws a CBDT emoji ABOVE the baseline by ~one em, so the ink sits at
+    # [cy - font_px, cy - 0.35*font_px] (measured).  Centring `cy` on the canvas
+    # puts the glyph half off the top and the crop then measures a clipped stub.
+    cy = int(h / 2 + 0.65 * font_px)
+    doc = ('<svg xmlns="http://www.w3.org/2000/svg" width="%(w)d" height="%(h)d">'
+           '<text x="%(cx)d" y="%(cy)d" font-size="%(f)d" text-anchor="middle" '
+           'dominant-baseline="central">%(t)s</text></svg>'
+           % {"w": w, "h": h, "cx": w // 2, "cy": cy, "f": font_px, "t": esc})
+    dest = os.path.join(inbox_dir(), "text-%s.svg" % hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")).hexdigest()[:8])
+    with open(dest, "w", encoding="utf-8") as f:
+        f.write(doc)
+    return dest, w
+
+
+def _download(url: str) -> str:
+    """GET into the inbox, capped at MAX_IMAGE_BYTES; extension from the URL,
+    content-sniffed for SVG so a ".svg" URL needs no extension at all."""
+    req = urllib.request.Request(url, headers={"User-Agent": "modchip-svg/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as r:  # noqa: S310
+            data = r.read(MAX_IMAGE_BYTES + 1)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise HelperError("download failed for %s: %s" % (url, exc), 1)
+    if not data:
+        raise HelperError("download empty: %s" % url, 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HelperError("download too large: %s (>%d B)" % (url, MAX_IMAGE_BYTES), 1)
+    name = re.sub(r"[^A-Za-z0-9._-]", "",
+                  url.split("#")[0].split("?")[0].rsplit("/", 1)[-1])[:64]
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in INPUT_RASTER_EXTS + (".svg",):
+        head = data[:512].lstrip(b"\xef\xbb\xbf").lstrip()
+        ext = ".svg" if head.startswith(b"<") else ".png"
+    dest = os.path.join(inbox_dir(), "%s%s" % (
+        hashlib.sha256(data).hexdigest()[:12], ext))
+    with open(dest, "wb") as f:
+        f.write(data)
+    return dest
+
+
+def _center_content(png_path: str, px: int, margin: float = 0.06) -> str:
+    """Crop to the ink, re-centre on a white square, in place.
+
+    WHY: pango lays an emoji out at the font's own line height, and a CBDT/CBLC
+    colour bitmap is NOT scaled past its embedded size — a `font-size="819"`
+    crab landed ~136 px tall in a corner of a 1024 canvas, and the model
+    faithfully traced that postage stamp (measured content_bbox
+    [605,736,895,992] before this existed).  Whatever the source's canvas, the
+    engine gets a centred subject at ~88 % of the frame.
+    """
+    try:
+        from PIL import Image, ImageChops
+    except ImportError:
+        return png_path                       # no Pillow: leave the raster alone
+    flat = Image.open(png_path).convert("RGBA")
+    base = Image.new("RGB", flat.size, (255, 255, 255))
+    base.paste(flat, mask=flat.split()[-1])
+    box = ImageChops.difference(
+        base, Image.new("RGB", base.size, (255, 255, 255))).convert("L").getbbox()
+    if not box:
+        # a blank canvas is NOT "a picture of nothing": the model traces a
+        # plausible icon anyway (measured: 294 B of confident nonsense from an
+        # off-canvas emoji), so the digest would look fine.  Refuse instead.
+        raise HelperError("input renders blank on white (nothing to trace): %s"
+                          % png_path, 1)
+    crop = base.crop(box)
+    inner = max(1, int(px * (1.0 - 2 * margin)))
+    scale = inner / float(max(crop.size))
+    crop = crop.resize((max(1, int(round(crop.width * scale))),
+                        max(1, int(round(crop.height * scale)))),
+                       Image.Resampling.LANCZOS)
+    out = Image.new("RGB", (px, px), (255, 255, 255))
+    out.paste(crop, ((px - crop.width) // 2, (px - crop.height) // 2))
+    out.save(png_path, format="PNG")
+    return png_path
+
+
+def resolve_input(src: str) -> str:
+    """Any caller-side input -> a raster path the padding pipeline can eat.
+
+    URL -> download; `.svg` -> rasterise; `text:<glyph>` -> pango -> rasterise;
+    anything else is returned untouched (so `run` still reports
+    `image_missing:<path>` for a typo, rather than silently tracing nothing).
+    Downloaded bodies are sniffed for SVG, never trusted from a MIME type.
+    The two normalised forms are re-centred as well (_center_content): what the
+    model should reason about is the subject, not the source's canvas."""
+    if src.startswith(TEXT_PREFIX):
+        text = src[len(TEXT_PREFIX):].strip()
+        if not text:
+            raise HelperError("empty text: input", 1)
+        # one glyph gets the biggest size pango still draws; a word shrinks so
+        # it stays inside its own canvas (the crop re-frames either way)
+        font_px = TEXT_FONT_PX if len(text) <= 3 else max(
+            48, int(TEXT_FONT_PX * 3.0 / len(text)))
+        doc, canvas_w = _text_document(text, font_px)
+        png = os.path.join(inbox_dir(), "%s.png" % os.path.splitext(
+            os.path.basename(doc))[0])
+        _rsvg_convert(doc, png, canvas_w, bg="white")
+        return _center_content(png, svg_input_px())
+    if URL_RE.match(src):
+        src = _download(src)
+    if not os.path.isfile(src):
+        return src
+    if _is_svg(src):
+        stem = re.sub(r"[^A-Za-z0-9._-]", "-",
+                      os.path.splitext(os.path.basename(src))[0])[:48] or "svg"
+        png = os.path.join(inbox_dir(), "%s-%s.png" % (stem, prepared_tag(src)))
+        _rsvg_convert(src, png, svg_input_px(), bg="white")
+        return _center_content(png, svg_input_px())
+    return src
+
+
+# ------------------------------------------------------ preview rendering ---
+
+def _preview_png(svg_path: str, source_image: str, out_png: str, *,
+                 px: int = PREVIEW_PX_DEFAULT, two_up: bool = True) -> str:
+    """Write the PNG that makes the SVG body unnecessary in an agent context:
+    `[source | trace]` (or the trace alone).  A subagent can LOOK at this and
+    report a verdict; nobody has to read 3 KB of path coordinates.
+
+    Same gray-127 canvas as `_prepare_raster`, so what the left panel shows is
+    what the model saw.  Renderer absence / raster failure is the caller's
+    warning, never a failed trace."""
+    try:
+        from PIL import Image  # lazy: CI has stdlib+numpy only
+    except ImportError as exc:
+        raise HelperError("Pillow required for --preview (%s)" % exc, 1)
+    trace = os.path.join(inbox_dir(), "preview-%s.png" % prepared_tag(svg_path))
+    _rsvg_convert(svg_path, trace, px)
+    panels: List[Any] = []
+    if two_up and source_image and os.path.isfile(source_image):
+        try:
+            src = Image.open(source_image).convert("RGBA")
+            base = Image.new("RGB", src.size, (255, 255, 255))
+            base.paste(src, mask=src.split()[-1])
+            panels.append(_contain_square(base, px))
+        except OSError:
+            pass
+    panels.append(Image.open(trace).convert("RGBA"))
+    gap = 8
+    h = max(p.height for p in panels)
+    sheet = Image.new("RGB", (sum(p.width for p in panels) + gap * (len(panels) - 1),
+                             h + gap * 2), (127, 127, 127))
+    x = gap
+    for p in panels:
+        sheet.paste(p.convert("RGB"), (x, (sheet.height - p.height) // 2))
+        x += p.width + gap
+    sheet.save(out_png, format="PNG")
+    return out_png
+
+
+def _contain_square(rgb: Any, px: int) -> Any:
+    """contain -> (px, px) on the same gray-127 canvas _prepare_raster uses."""
+    from PIL import Image, ImageOps
+    return ImageOps.pad(rgb, (px, px), color=(127, 127, 127),
+                        method=Image.Resampling.BILINEAR)
+
+
 # ------------------------------------------------------------ generation ---
 
 @dataclass
@@ -1314,15 +1573,20 @@ class SvgResult:
     resume_used: bool = False
     mode: str = "icon"
     digest: Optional[dict] = None
+    preview: str = ""
+    source: str = ""
 
     def envelope(self, inline: str = "digest", text: str = "") -> Dict[str, Any]:
         out: Dict[str, Any] = {
-            "ok": self.ok, "path": self.path, "bytes": self.bytes,
-            "sha256": self.sha256, "valid": self.valid,
+            "ok": self.ok, "path": self.path, "preview": self.preview,
+            "bytes": self.bytes, "sha256": self.sha256, "valid": self.valid,
             "warnings": self.warnings, "gen_tokens": self.gen_tokens,
             "wall_ms": self.wall_ms, "resume_used": self.resume_used,
             "mode": self.mode, "digest": self.digest,
         }
+        # only when it differs from what the caller passed (URL / .svg / text:)
+        if self.source:
+            out["source"] = self.source
         if inline == "svg":
             out["svg"] = text
         return out
@@ -1507,12 +1771,19 @@ def _finalize_text(text: str, do_tidy: bool) -> Tuple[str, Any, List[str]]:
 def raster_to_svg(image_path: str, out_path: str = "", *, mode: str = "icon",
                   temperature: Optional[float] = None, max_tokens: Optional[int] = None,
                   inline: str = "digest", tidy: bool = True,
-                  timeout_s: float = TIMEOUT_S_DEFAULT, seed: Optional[int] = None
-                  ) -> SvgResult:
+                  timeout_s: float = TIMEOUT_S_DEFAULT, seed: Optional[int] = None,
+                  preview: str = PREVIEW_MODE_DEFAULT,
+                  preview_px: int = PREVIEW_PX_DEFAULT) -> SvgResult:
     """The §3.1 pipeline: verify+gate server, flock single-flight, vendor
     preprocessing, one generation + at most one resume, tidy/digest, atomic
     write under ${WORKSPACE_DIR}/svg/.  Returns a digest envelope — with
-    inline='digest' the SVG BODY is never part of it (plan decision 7)."""
+    inline='digest' the SVG BODY is never part of it (plan decision 7).
+
+    `image_path` may be a raster, a URL, an existing `.svg` or `text:<glyph>`
+    (see resolve_input); `result.source` names the raster actually sent when it
+    was not a plain file.  `preview` writes a [source | trace] PNG next to the
+    output so a subagent can LOOK at the result instead of anyone reading the
+    path data into a context window."""
     t0 = time.monotonic()
     deadline = t0 + float(timeout_s)
     warnings: List[str] = []
@@ -1529,6 +1800,14 @@ def raster_to_svg(image_path: str, out_path: str = "", *, mode: str = "icon",
     max_tokens = clamped
 
     result = SvgResult(ok=False, mode=mode)
+    # one command, any input: normalise BEFORE the isfile/size gates so the URL,
+    # .svg and text: forms hit exactly the same guards as a local PNG.  `source`
+    # is recorded only when normalisation actually changed the input (a URL /
+    # .svg / glyph becomes a raster in run/inbox/) — a plain PNG call stays lean.
+    normalised = resolve_input(image_path)
+    if normalised != image_path:
+        result.source = normalised
+    image_path = normalised
     if not os.path.isfile(image_path):
         result.warnings = ["image_missing:%s" % image_path]
         result.wall_ms = int((time.monotonic() - t0) * 1000)
@@ -1635,6 +1914,16 @@ def raster_to_svg(image_path: str, out_path: str = "", *, mode: str = "icon",
         result.path = dest
         result.bytes = os.path.getsize(dest)
         result.sha256 = sha
+        # the verification artefact: cheap to make (one rsvg pass + one paste),
+        # and it is what removes the "cat the .svg" temptation.  A missing
+        # renderer costs a warning, never a trace.
+        if preview != "off":
+            try:
+                result.preview = _preview_png(
+                    dest, image_path, dest + ".png", px=int(preview_px),
+                    two_up=(preview == "both"))
+            except HelperError as exc:
+                warnings.append("no_preview:%s" % str(exc).splitlines()[0][:120])
 
     result.valid = bool(rep.valid)
     result.resume_used = resume_used
@@ -1698,7 +1987,9 @@ def _envelope_json(env: Dict[str, Any], limit: int = ENVELOPE_MAX_BYTES) -> str:
         e["digest"] = {"note": "digest_truncated_for_envelope"}
 
     def _shorten_path(e):
-        e["path"] = os.path.basename(str(e.get("path") or ""))
+        for k in ("path", "preview", "source"):
+            if e.get(k):
+                e[k] = os.path.basename(str(e[k]))
         cur = e.get("warnings")
         e["warnings"] = (list(cur) if isinstance(cur, list) else []) + [
             "envelope_path_shortened"]
@@ -1718,6 +2009,7 @@ def _envelope_json(env: Dict[str, Any], limit: int = ENVELOPE_MAX_BYTES) -> str:
             return data.decode("utf-8")
     env = {"ok": bool(env.get("ok")),
            "path": str(env.get("path") or "")[-64:],
+           "preview": str(env.get("preview") or "")[-64:],
            "bytes": int(env.get("bytes") or 0),
            "sha256": str(env.get("sha256") or ""),
            "valid": bool(env.get("valid")),
@@ -1737,27 +2029,34 @@ def _envelope_json(env: Dict[str, Any], limit: int = ENVELOPE_MAX_BYTES) -> str:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    # the envelope is the DEFAULT output: one capped JSON line, no body, no
+    # flag to remember.  `--text` is the old human 2-4 line form; `--json` is
+    # accepted and ignored because every caller already passes it.
+    as_json = not getattr(args, "text", False)
     try:
         res = raster_to_svg(
             args.image, args.out, mode=args.mode,
             temperature=args.temperature, max_tokens=args.max_tokens,
             inline="svg" if args.inline == "svg" else "digest",
-            tidy=not args.no_tidy, timeout_s=args.timeout, seed=args.seed)
+            tidy=not args.no_tidy, timeout_s=args.timeout, seed=args.seed,
+            preview=args.preview, preview_px=args.preview_px)
     except HelperError as exc:
-        if args.json:
+        if as_json:
             print(json.dumps({"ok": False, "error": str(exc), "warnings": [str(exc)]},
                              separators=(",", ":")))
         else:
             sys.stderr.write("[!] %s\n" % exc)
         return exc.exit_code
     env = res.envelope(inline="digest")
+    if args.inline == "path":
+        env.pop("digest", None)      # same contract as the MCP tool's inline=path
     if args.inline == "svg" and res.path:
         try:
             with open(res.path, "r", encoding="utf-8") as f:
                 env["svg"] = f.read()
         except OSError:
             pass
-    if args.json:
+    if as_json:
         if args.inline == "svg":
             # human debugging: the body rides along and no cap is claimed
             print(json.dumps(env, separators=(",", ":")))
@@ -1768,6 +2067,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("ok=%s valid=%s path=%s bytes=%d gen_tokens=%d wall_ms=%d resume=%s"
               % (res.ok, res.valid, res.path, res.bytes, res.gen_tokens,
                  res.wall_ms, res.resume_used))
+        if res.preview:
+            print("preview=%s  <- let a subagent LOOK at this; do not read the svg"
+                  % res.preview)
         if res.warnings:
             print("warnings: %s" % ", ".join(res.warnings))
         if res.digest is not None:
@@ -1830,17 +2132,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = ap.add_subparsers(dest="cmd")
 
     run = sub.add_parser("run", help="trace one image into an SVG file")
-    run.add_argument("image")
+    run.add_argument("image", help="raster | http(s)://URL | .svg | text:<glyph>")
     run.add_argument("-o", "--out", default="", help="output path (default: workspace/svg/<slug>-<sha8>.svg)")
     run.add_argument("--mode", choices=sorted(MODES), default="icon")
     run.add_argument("--temperature", type=float, default=None)
     run.add_argument("--max-tokens", type=int, default=None)
     run.add_argument("--inline", choices=["digest", "path", "svg"], default="digest",
-                     help="digest (default): never the body; svg: include body (human debugging)")
+                     help="digest (default): structural summary, never the body; "
+                          "path: no digest; svg: embed the body (human debugging)")
+    run.add_argument("--preview", choices=["both", "trace", "off"],
+                     default=os.environ.get("MODCHIP_SVG_PREVIEW", PREVIEW_MODE_DEFAULT),
+                     help="write <out>.png = [source | trace] side by side (default: both)")
+    run.add_argument("--preview-px", type=int, default=PREVIEW_PX_DEFAULT,
+                     help="preview panel width in px (default: %d)" % PREVIEW_PX_DEFAULT)
     run.add_argument("--no-tidy", action="store_true", help="skip svg_toolkit.tidy()")
     run.add_argument("--timeout", type=float, default=timeout_s_default())
     run.add_argument("--seed", type=int, default=None)
-    run.add_argument("--json", action="store_true", help="one JSON object <=1.6 KB on stdout")
+    run.add_argument("--json", action="store_true",
+                     help="(already the default) one JSON envelope <=1.6 KB on stdout")
+    run.add_argument("--text", action="store_true",
+                     help="human 2-4 line output instead of the JSON envelope")
     run.set_defaults(func=_cmd_run)
 
     st = sub.add_parser("start", help="verify + RAM-gate + launch the helper server")

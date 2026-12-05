@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,10 @@ try:
     HAVE_PIL = True
 except ImportError:
     HAVE_PIL = False
+
+#: svg_helper shells out to rsvg-convert for .svg/text: inputs and for the
+#: preview PNG; tests that need a renderer skip when the box has none.
+HAVE_RSVG = shutil.which("rsvg-convert") is not None
 
 #: MEASURED, not transcribed: VmHWM (== peak VmRSS) of the svg server process
 #: during one real `./modchip svg run` of a corpus raster on the pinned engine
@@ -380,7 +385,9 @@ class _FakeServer(unittest.TestCase):
                     mock.patch.object(sh, "ensure_svg_server", return_value="READY"), \
                     mock.patch.object(sh, "_post_image", return_value=post_return), \
                     mock.patch.object(sh, "_resume", return_value=resume_return):
-                res = sh.raster_to_svg(img)
+                # preview off: these tests are about the pipeline, and the
+                # preview renderer is an external binary (see InputContractTest)
+                res = sh.raster_to_svg(img, preview="off")
             return res, ws
 
 
@@ -630,6 +637,22 @@ class SchemaParityTest(unittest.TestCase):
         d = mcp.TOOL["description"].lower()
         for frag in ("path", "digest", "never the svg body", "result.path"):
             self.assertIn(frag, d)
+
+    def test_schemas_advertise_every_input_form(self):
+        # `run <input>` normalises all of these (svg_helper.resolve_input).  A
+        # client that is not told keeps doing the download/rasterise dance by
+        # hand — which is the token cost this whole surface exists to remove.
+        forms = ("http(s)://", ".svg", "text:<glyph>")
+        with open(PUBLISHED_SCHEMA, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        texts = [doc["function"]["parameters"]["properties"]["image_path"]["description"],
+                 mcp.TOOL["inputSchema"]["properties"]["image_path"]["description"]]
+        for text in texts:
+            for form in forms:
+                self.assertIn(form, text)
+        # and the look-at-the-PNG rule, on both sides
+        self.assertIn("preview", doc["function"]["description"])
+        self.assertIn("result.preview", mcp.TOOL["description"])
 
 
 class McpProtocolTest(unittest.TestCase):
@@ -1486,6 +1509,267 @@ class EnvelopeCapTest(unittest.TestCase):
         got = json.loads(line)
         self.assertEqual(got["path"], "out.svg")
         self.assertIn("envelope_path_shortened", got["warnings"])
+
+
+# ------------------------------------------- one command, any input -------
+
+class InputContractTest(unittest.TestCase):
+    """`run <input>` normalises URL / .svg / text:<glyph> to the raster the
+    model actually sees, so the agent needs ONE command and no decisions.
+
+    NOTE: these tests shell out to rsvg-convert (fontconfig), so the ambient
+    environment is kept — `clear=True` here once produced an all-white render
+    and a confidently wrong trace."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {"WORKSPACE_DIR": self.tmp.name,
+                                                "MODCHIP_SVG_SVG_INPUT_PX": "256"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_plain_raster_passes_through_untouched(self):
+        p = _touch_file(os.path.join(self.tmp.name, "a.png"), "\x89PNG")
+        self.assertEqual(sh.resolve_input(p), p)
+
+    def test_typo_is_not_silently_traced(self):
+        # resolve_input must NOT invent a raster for a missing file: the caller
+        # still gets image_missing:<path> from raster_to_svg's own guard.
+        self.assertEqual(sh.resolve_input("/no/such/x.png"), "/no/such/x.png")
+
+    @unittest.skipUnless(HAVE_RSVG, "needs rsvg-convert")
+    def test_svg_input_is_rasterised_into_the_inbox(self):
+        p = _touch_file(os.path.join(self.tmp.name, "logo.svg"),
+                        '<svg xmlns="http://www.w3.org/2000/svg" width="10" '
+                        'height="10"><rect width="10" height="10"/></svg>')
+        out = sh.resolve_input(p)
+        self.assertNotEqual(out, p)
+        self.assertTrue(out.endswith(".png"))
+        self.assertIn("inbox", out)                       # never next to the source
+        self.assertTrue(os.path.isfile(out))
+
+    @unittest.skipUnless(HAVE_RSVG, "needs rsvg-convert")
+    def test_svg_is_sniffed_not_trusted_from_the_extension(self):
+        p = _touch_file(os.path.join(self.tmp.name, "asset.bin"),
+                        '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" '
+                        'width="4" height="4"><rect width="4" height="4"/></svg>')
+        self.assertTrue(sh._is_svg(p))
+        self.assertTrue(sh.resolve_input(p).endswith(".png"))
+
+    @unittest.skipUnless(HAVE_RSVG and HAVE_PIL, "needs rsvg-convert + Pillow")
+    def test_text_prefix_renders_a_colour_glyph(self):
+        out = sh.resolve_input("text:\U0001F980")          # crab
+        self.assertTrue(os.path.isfile(out))
+        from PIL import Image, ImageChops
+        im = Image.open(out)
+        self.assertEqual(im.size, (sh.svg_input_px(), sh.svg_input_px()))
+        # centred: the ink bbox must sit in the middle of the frame, whatever
+        # size pango chose for the embedded bitmap (measured regression: the
+        # glyph landed at [605,736,895,992] and the trace followed it there)
+        ink = ImageChops.difference(im.convert("RGB"),
+                                    Image.new("RGB", im.size, (255, 255, 255))
+                                    ).convert("L").getbbox()
+        cx = (ink[0] + ink[2]) / 2.0
+        cy = (ink[1] + ink[3]) / 2.0
+        self.assertLess(abs(cx - im.width / 2), im.width * 0.05)
+        self.assertLess(abs(cy - im.height / 2), im.height * 0.05)
+        self.assertGreater(min(ink[2] - ink[0], ink[3] - ink[1]), im.width * 0.5)
+
+    def test_missing_renderer_names_the_fix(self):
+        p = _touch_file(os.path.join(self.tmp.name, "a.svg"),
+                        '<svg xmlns="http://www.w3.org/2000/svg"/>')
+        with mock.patch.object(sh, "rsvg_bin", return_value=""):
+            with self.assertRaises(sh.HelperError) as cm:
+                sh.resolve_input(p)
+        self.assertEqual(cm.exception.exit_code, 1)
+        self.assertIn("rsvg-convert", str(cm.exception))
+
+    def test_unreachable_url_fails_once_with_the_url(self):
+        # port 1 on loopback: refused immediately, no network in the suite
+        with self.assertRaises(sh.HelperError) as cm:
+            sh.resolve_input("http://127.0.0.1:1/logo.svg")
+        self.assertIn("download failed", str(cm.exception))
+
+    def test_download_sniffs_svg_and_names_by_content_hash(self):
+        body = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+        fake = mock.MagicMock()
+        fake.__enter__ = lambda s: fake
+        fake.__exit__ = lambda *a: False
+        fake.read = lambda n: body
+        with mock.patch.object(sh.urllib.request, "urlopen", return_value=fake):
+            got = sh._download("https://host/path/whatever")   # no extension
+        self.assertTrue(got.endswith(".svg"))
+        self.assertEqual(open(got, "rb").read(), body)
+
+    def test_download_honours_the_body_cap(self):
+        big = b"x" * (sh.MAX_IMAGE_BYTES + 1)
+        fake = mock.MagicMock()
+        fake.__enter__ = lambda s: fake
+        fake.__exit__ = lambda *a: False
+        fake.read = lambda n: big
+        with mock.patch.object(sh.urllib.request, "urlopen", return_value=fake):
+            with self.assertRaises(sh.HelperError) as cm:
+                sh._download("https://host/a.png")
+        self.assertIn("too large", str(cm.exception))
+
+
+# ------------------------------------------------------------ preview ------
+
+class PreviewTest(unittest.TestCase):
+    """The PNG is what makes reading the SVG body unnecessary — a subagent can
+    look at it, so 3 KB of coordinates never enter anybody's context."""
+
+    SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+           '<rect width="100" height="100" fill="#f00"/></svg>')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {"WORKSPACE_DIR": self.tmp.name,
+                                                "MODCHIP_SVG_SVG_INPUT_PX": "256"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    @unittest.skipUnless(HAVE_RSVG and HAVE_PIL, "needs rsvg-convert + Pillow")
+    def test_two_up_sheet_is_source_and_trace_side_by_side(self):
+        from PIL import Image
+        svg = _touch_file(os.path.join(self.tmp.name, "t.svg"), self.SVG)
+        src = os.path.join(self.tmp.name, "src.png")
+        Image.new("RGB", (100, 100), (0, 0, 255)).save(src)
+        out = sh._preview_png(svg, src, svg + ".png", px=64, two_up=True)
+        self.assertEqual(out, svg + ".png")
+        im = Image.open(out)
+        # two 64-px panels + one inter-panel gap, gray canvas height + 2 gaps
+        self.assertEqual(im.size, (2 * 64 + 8, 64 + 16))
+        self.assertEqual(im.getpixel((32, 32)), (0, 0, 255))      # left = source
+        self.assertEqual(im.getpixel((64 + 8 + 32, 32)), (255, 0, 0))  # right = trace
+
+    @unittest.skipUnless(HAVE_RSVG and HAVE_PIL, "needs rsvg-convert + Pillow")
+    def test_trace_only_panel(self):
+        from PIL import Image
+        svg = _touch_file(os.path.join(self.tmp.name, "t.svg"), self.SVG)
+        out = sh._preview_png(svg, "/no/such.png", svg + ".png", px=32, two_up=False)
+        self.assertEqual(Image.open(out).size, (32, 32 + 16))
+
+    def test_preview_failure_never_costs_the_trace(self):
+        with mock.patch.object(sh, "_preview_png",
+                               side_effect=sh.HelperError("no renderer", 1)):
+            res = _call_pipeline(self.SVG)
+        self.assertTrue(res.ok)                       # the SVG is still written
+        self.assertTrue(any(w.startswith("no_preview:") for w in res.warnings),
+                        res.warnings)
+        self.assertEqual(res.preview, "")
+
+    def test_envelope_carries_preview_and_omits_empty_source(self):
+        r = sh.SvgResult(ok=True, path="/ws/x.svg", preview="/ws/x.svg.png")
+        env = r.envelope()
+        self.assertEqual(env["preview"], "/ws/x.svg.png")
+        self.assertNotIn("source", env)               # plain file input stays lean
+        r.source = "/ws/run/inbox/deadbeef0.png"
+        self.assertEqual(r.envelope()["source"], r.source)
+
+    def test_long_paths_shorten_together(self):
+        # preview/source must not be able to break the 1.6 KB promise
+        env = sh.SvgResult(ok=True, path="/ws/" + "a" * 900 + "/x.svg",
+                           preview="/ws/" + "b" * 900 + "/x.svg.png",
+                           source="/ws/" + "c" * 900 + "/r.png",
+                           sha256="ab" * 32, bytes=1, valid=True,
+                           digest={"valid": True}).envelope()
+        blob = sh._envelope_json(env)
+        self.assertLessEqual(len(blob.encode("utf-8")), sh.ENVELOPE_MAX_BYTES)
+        got = json.loads(blob)
+        self.assertEqual(got["preview"], "x.svg.png")
+
+    def test_center_content_recentres_a_corner_subject(self):
+        if not (HAVE_RSVG and HAVE_PIL):
+            self.skipTest("needs rsvg-convert + Pillow")
+        from PIL import Image, ImageChops
+        p = os.path.join(self.tmp.name, "corner.png")
+        im = Image.new("RGB", (200, 200), (255, 255, 255))
+        for x in range(150, 180):                    # 30x30 block, bottom-right
+            for y in range(150, 180):
+                im.putpixel((x, y), (0, 0, 0))
+        im.save(p)
+        sh._center_content(p, 200)
+        back = Image.open(p).convert("RGB")
+        box = ImageChops.difference(back, Image.new("RGB", back.size, (255,) * 3)
+                                    ).convert("L").getbbox()
+        self.assertAlmostEqual((box[0] + box[2]) / 2, 100, delta=2)
+        self.assertAlmostEqual((box[1] + box[3]) / 2, 100, delta=2)
+        self.assertEqual(box[2] - box[0], int(200 * (1 - 2 * 0.06)))   # ~88 %
+
+    def test_center_content_refuses_a_blank_canvas(self):
+        # the model traces a plausible icon on white anyway; the normaliser
+        # must be the one that says "nothing to trace"
+        if not HAVE_PIL:
+            self.skipTest("needs Pillow")
+        from PIL import Image
+        p = os.path.join(self.tmp.name, "blank.png")
+        Image.new("RGB", (64, 64), (255, 255, 255)).save(p)
+        with self.assertRaises(sh.HelperError) as cm:
+            sh._center_content(p, 64)
+        self.assertIn("blank", str(cm.exception))
+
+    def test_empty_text_input_is_refused(self):
+        with self.assertRaises(sh.HelperError):
+            sh.resolve_input("text:   ")
+
+
+def _call_pipeline(body, **kw):
+    """raster_to_svg with the transport faked (same shape as _FakeServer)."""
+    with tempfile.TemporaryDirectory() as ws:
+        img = _touch_file(os.path.join(ws, "in.png"), "x")
+        with mock.patch.dict(os.environ, {"WORKSPACE_DIR": ws}, clear=True), \
+                mock.patch.object(sh, "_prepare_raster", return_value=img), \
+                mock.patch.object(sh, "ensure_svg_server", return_value="READY"), \
+                mock.patch.object(sh, "_post_image", return_value=(body, 5, {})), \
+                mock.patch.object(sh, "_resume", return_value=("</svg>", 1)):
+            return sh.raster_to_svg(img, **kw)
+
+
+# ------------------------------------------------------------- CLI shape ----
+
+class CliDefaultTest(unittest.TestCase):
+    """The envelope is the DEFAULT: no --json to remember, no body to cat."""
+
+    def _run(self, argv, preview="/ws/x.svg.png"):
+        res = sh.SvgResult(ok=True, path="/ws/x.svg", bytes=3085, sha256="ab" * 32,
+                           valid=True, gen_tokens=1483, wall_ms=52000, mode="icon",
+                           digest={"n_paths": 12}, preview=preview)
+        out = io.StringIO()
+        with mock.patch.object(sh, "raster_to_svg", return_value=res), \
+                contextlib.redirect_stdout(out):
+            rc = sh.main(argv)
+        return rc, out.getvalue()
+
+    def test_default_stdout_is_one_json_line(self):
+        rc, txt = self._run(["run", "in.png"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(txt.strip().splitlines()), 1)
+        got = json.loads(txt)
+        self.assertEqual(got["path"], "/ws/x.svg")
+        self.assertEqual(got["preview"], "/ws/x.svg.png")
+        self.assertNotIn("svg", got)
+
+    def test_inline_path_drops_the_digest(self):
+        # was a silent no-op in the CLI while the MCP tool honoured it
+        _, got = self._run(["run", "in.png", "--inline", "path"])
+        self.assertNotIn("digest", json.loads(got))
+
+    def test_text_flag_is_the_human_form(self):
+        rc, txt = self._run(["run", "in.png", "--text"])
+        self.assertEqual(rc, 0)
+        self.assertIn("ok=True", txt)
+        self.assertIn("preview=/ws/x.svg.png", txt)
+        self.assertRaises(json.JSONDecodeError, json.loads, txt.strip().splitlines()[0])
+
+    def test_run_help_advertises_every_input_form(self):
+        out = subprocess.run([sys.executable, os.path.join(SCRIPTS_DIR, "svg_helper.py"),
+                              "run", "--help"], stdout=subprocess.PIPE,
+                             check=True).stdout.decode()
+        for form in ("http", ".svg", "text:", "--preview"):
+            self.assertIn(form, out)
 
 
 if __name__ == "__main__":
