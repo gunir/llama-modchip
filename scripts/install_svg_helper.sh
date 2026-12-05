@@ -36,6 +36,9 @@
 #                        --channel local on a write path this is an error,
 #                        because the local write path is models/svg)
 #   --force              allow install_local() to overwrite a DIFFERENT file
+#   --copy               copy into the runtime dir even when ${DIST} is on the same
+#                        filesystem (default: hardlink, so installing 3.8 GB of
+#                        already-present weights writes no bytes)
 #   --verify-only        check every expected file of the channel against the
 #                        pins and exit; writes nothing
 #   --print-pins [c]     print the channel pins as one JSON object on stdout
@@ -127,6 +130,7 @@ WORKSPACE_DIR="${WORKSPACE_DIR:-${REPO_ROOT}/workspace}"
 CHANNEL="local"
 DIST_ONLY=0
 FORCE=0
+COPY_MODE=0
 VERIFY_ONLY=0
 PRINT_PINS=0
 
@@ -152,6 +156,7 @@ while [[ $# -gt 0 ]]; do
             shift 2 ;;
         --dist-only)  DIST_ONLY=1;  shift ;;
         --force)      FORCE=1;      shift ;;
+        --copy)       COPY_MODE=1;  shift ;;
         --verify-only) VERIFY_ONLY=1; shift ;;
         --print-pins)
             PRINT_PINS=1
@@ -359,6 +364,23 @@ verify() {
     return 1
 }
 
+# on_same_fs A B - true when both paths sit on the same mounted filesystem.
+# Compares st_dev of the nearest EXISTING ancestor, because DEST_DIR may not have
+# been created yet. Hardlinks are only possible in that case - and only there is
+# an "install" of already-present weights genuinely free.
+on_same_fs() {
+    local a b d
+    for d in "$1" "$2"; do
+        local probe="$d"
+        while [[ ! -e "$probe" && "$probe" != "/" ]]; do probe="$(dirname "$probe")"; done
+        [[ -e "$probe" ]] || return 1
+        local got
+        got="$(stat -c %d -- "$probe" 2>/dev/null)" || return 1
+        if [[ -z "${a:-}" ]]; then a="$got"; else b="$got"; fi
+    done
+    [[ -n "$b" && "$a" == "$b" ]]
+}
+
 # --------------------------------------------------------------------- fetch ---
 fetch() {
     local entry name bytes sha target part url
@@ -441,6 +463,7 @@ install_local() {
     local entry name bytes sha src target rc
     local -a todo=()
     local need_bytes=0
+    local bytes_left=0
     # pass 1: classify every pinned file (cached / to-copy) and total the
     # bytes that still have to be written — BEFORE anything is copied.
     for entry in "${CHANNEL_FILES[@]}"; do
@@ -465,24 +488,64 @@ install_local() {
         fi
         todo+=("$entry")
         need_bytes=$((need_bytes + bytes))
+        bytes_left=$((bytes_left + bytes))
     done
-    # MAJOR 3: free-space gate for exactly what is still to be written, on
-    # the RESOLVED destination, before the first cp.  (A cached run writes
-    # nothing and needs no gate.)
-    if [[ ${#todo[@]} -gt 0 ]]; then
-        log "[i] local channel pins total $(pinned_total_bytes) B; still to copy: ${need_bytes} B"
-        require_free_space "$DEST_DIR" "$need_bytes" \
-            || die "environment gate failed: not enough space for the local channel (see above)"
+    # Deciding link-vs-copy BEFORE the free-space gate matters: a link writes no
+    # bytes, so requiring the full pinned size to be free would refuse an install
+    # that costs nothing (and on the 24 G volume that difference is the whole
+    # point of MAJOR 3). --copy forces the expensive path.
+    local mode=copy
+    if [[ "$COPY_MODE" == "0" ]] && on_same_fs "$DIST" "$DEST_DIR"; then
+        mode=link
+        log "[i] ${DIST} and ${DEST_DIR} share a filesystem: installing by hardlink (writes no bytes; --copy to force)"
     fi
-    # pass 2: copy + verify.  A failed cp or a failed post-copy verify LEAVES
-    # A DIFFERENT FILE at the target, which would make the next run refuse
-    # without --force — exactly the ENOSPC fragment MAJOR 3 names.  Remove it.
+    # MAJOR 3: free-space gate for exactly what is still to be written, on
+    # the RESOLVED destination, before the first placement.  A fully linked run
+    # needs nothing, so it is skipped with a note.
+    if [[ ${#todo[@]} -gt 0 ]]; then
+        log "[i] local channel pins total $(pinned_total_bytes) B; still to place: ${need_bytes} B"
+        if [[ "$mode" == "link" ]]; then
+            log "[i] free-space gate not applicable: nothing will be written"
+        else
+            require_free_space "$DEST_DIR" "$need_bytes" \
+                || die "environment gate failed: not enough space for the local channel (see above)"
+        fi
+    fi
+    # pass 2: place + verify.  A failed placement or a failed post-placement
+    # verify LEAVES A DIFFERENT FILE at the target, which would make the next run
+    # refuse without --force — exactly the ENOSPC fragment MAJOR 3 names. Remove it.
+    #
+    # The weights already exist on this volume (built into ${DIST}), so copying
+    # them here duplicated 3.8 GB of bytes for no reason. When ${DIST} and the
+    # destination share a filesystem the runtime path becomes a second NAME for
+    # the same inode (`ln`), which costs nothing and stays byte-identical by
+    # construction; otherwise it is a copy. Unlinking the target FIRST is not
+    # cosmetic: `cp -f A B` where B is a hardlink of A is GNU cp's "are the same
+    # file" case, and a rebuilt artefact must get a fresh inode rather than an
+    # in-place write through a shared one. Verification is unchanged - it hashes
+    # whatever bytes the runtime path resolves to.
     for entry in ${todo[@]+"${todo[@]}"}; do
         IFS=$'\t' read -r name bytes sha <<< "$entry"
+        bytes_left=$((bytes_left - bytes))
         src="${DIST}/${name}"
         target="${DEST_DIR}/${name}"
         mkdir -p -- "$DEST_DIR" || die "cannot create destination: ${DEST_DIR}"
-        if ! cp -f -- "$src" "$target"; then
+        rm -f -- "$target"
+        if [[ "$mode" == "link" ]]; then
+            if ln -- "$src" "$target"; then
+                :  # no bytes written; verify below still reads the real bytes
+            else
+                log "[i] hardlink refused (${name}); falling back to copy"
+                mode=copy
+                # the gate was skipped for the link path; run it now, sized to
+                # this file plus everything still queued after it
+                if ! require_free_space "$DEST_DIR" "$((bytes_left + bytes))"; then
+                    rm -f -- "$target"
+                    die "environment gate failed after the hardlink was refused"
+                fi
+            fi
+        fi
+        if [[ "$mode" == "copy" ]] && ! cp -f -- "$src" "$target"; then
             rm -f -- "$target"
             die "copy failed: ${src} -> ${target} (partial target removed — re-run once the volume has space)"
         fi
@@ -490,7 +553,7 @@ install_local() {
             rm -f -- "$target"
             die_verify "post-copy verification failed: ${target} (source ${src}) — bad target removed, re-run the install"
         fi
-        log "[ok] installed ${target}"
+        log "[ok] installed ${target} (${mode})"
     done
 }
 
