@@ -1,0 +1,2799 @@
+{
+ "arms": {
+  "V_A": "A ours (B4 + our 2048 mmproj, no --jinja)",
+  "V_U": "U upstream Q8 (B3p portable + upstream mmproj, --jinja)",
+  "V_UM": "UM upstream MaxQ (B3p portable + upstream mmproj, --jinja)"
+ },
+ "aspect_err_ink_mean_over_18": {
+  "V_A": 0.147401,
+  "V_U": 0.15087,
+  "V_UM": 0.163417
+ },
+ "binaries": {
+  "B3p": {
+   "build_dir": "build-v33-portable",
+   "flags": "-march=skylake-avx512 -mavx512vbmi -mavx512vnni, GGML_NATIVE=OFF",
+   "path": "bin/llama-server-modchip-v33-portable",
+   "sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "source": "b12981 (017c3a785) + llama-modchip v3.3 patch + 2 mtmd hunks"
+  },
+  "B4": {
+   "build_dir": "build-v33-plain",
+   "flags": "-march=skylake-avx512 -mavx512vbmi -mavx512vnni, GGML_NATIVE=OFF",
+   "path": "bin/llama-server-svg-v33-f16mask",
+   "sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "source": "b12981 (017c3a785) + patches/upstream/unlimited-svg-mtmd-v2.patch (3 hunks)"
+  }
+ },
+ "branch": "unlimited-svg",
+ "control_f16_mask_hunk": {
+  "delta_mib": 12432.0,
+  "reading": "identical base commit (017c3a785), identical mmproj/model/argv; the only difference between the two trees is the f16 rel-pos-mask hunk (+ the modchip v3.3 patch set, which does not touch the vision graph), so the 12.18 GiB saving is attributable to the f16 mask hunk",
+  "with_hunk": {
+   "log": "${MODCHIP_SVG_DIST}/bench/h2h_r{1,2,3}/V_A/ws/logs/svg_server.log",
+   "mtmd_cpu_compute_buffer_mib": 6436.22
+  },
+  "without_hunk": {
+   "load_hparams_image_size": 2048,
+   "log": "${TMP}/b3p2048/logs/out3.log",
+   "mtmd_cpu_compute_buffer_mib": 18868.22,
+   "preproc_tiles_line": "absent"
+  }
+ },
+ "cost": {
+  "V_A": {
+   "decode_tps": 53.9633,
+   "gen_tokens": 660.0556,
+   "n_with_timing": 18,
+   "prompt_eval_s": 20.9672,
+   "prompt_tokens": 1060.1667,
+   "wall_s": 34.1772
+  },
+  "V_U": {
+   "decode_tps": 48.9176,
+   "gen_tokens": 617.4706,
+   "n_with_timing": 17,
+   "prompt_eval_s": 20.1906,
+   "prompt_tokens": 1916.1765,
+   "wall_s": 33.4853
+  },
+  "V_UM": {
+   "decode_tps": 52.2372,
+   "gen_tokens": 631.6667,
+   "n_with_timing": 18,
+   "prompt_eval_s": 21.0678,
+   "prompt_tokens": 1916.1667,
+   "wall_s": 33.8606
+  }
+ },
+ "fairness_prepared_sha256": {
+  "barchart": [
+   "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f"
+  ],
+  "geometric_logo": [
+   "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330"
+  ],
+  "icon_ring": [
+   "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25"
+  ],
+  "nested_shapes": [
+   "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17"
+  ],
+  "pixelated_icon": [
+   "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923"
+  ],
+  "wordmark": [
+   "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e"
+  ]
+ },
+ "filter_probe": {
+  "note": "_prepare_raster has no resample kwarg; PIL Image.resize monkeypatched for the duration of the helper's own prepare",
+  "prepared": [
+   {
+    "image": "pixelated_icon.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/pixelated_icon-2048-ba565373.png",
+    "prepared_sha256": "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3",
+    "tag": "r1/nearest/pixelated_icon"
+   },
+   {
+    "image": "geometric_logo.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/geometric_logo-2048-9a6bc1ef.png",
+    "prepared_sha256": "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597",
+    "tag": "r1/nearest/geometric_logo"
+   },
+   {
+    "image": "pixelated_icon.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/pixelated_icon-2048-ba565373.png",
+    "prepared_sha256": "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3",
+    "tag": "r1/box/pixelated_icon"
+   },
+   {
+    "image": "geometric_logo.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/geometric_logo-2048-9a6bc1ef.png",
+    "prepared_sha256": "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597",
+    "tag": "r1/box/geometric_logo"
+   },
+   {
+    "image": "pixelated_icon.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/pixelated_icon-2048-ba565373.png",
+    "prepared_sha256": "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3",
+    "tag": "r2/nearest/pixelated_icon"
+   },
+   {
+    "image": "geometric_logo.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/geometric_logo-2048-9a6bc1ef.png",
+    "prepared_sha256": "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597",
+    "tag": "r2/nearest/geometric_logo"
+   },
+   {
+    "image": "pixelated_icon.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/pixelated_icon-2048-ba565373.png",
+    "prepared_sha256": "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3",
+    "tag": "r2/box/pixelated_icon"
+   },
+   {
+    "image": "geometric_logo.png",
+    "prepared_path": "${TMP}/probe_ws/run/prepared/geometric_logo-2048-9a6bc1ef.png",
+    "prepared_sha256": "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597",
+    "tag": "r2/box/geometric_logo"
+   }
+  ],
+  "rows": [
+   {
+    "aspect_err_ink": 0.0,
+    "filter": "nearest",
+    "gen_tokens": 510,
+    "image": "pixelated_icon",
+    "iou_ink": 0.8818460294269115,
+    "n_paths": 5,
+    "ok": true,
+    "prepared_sha256": [
+     "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3"
+    ],
+    "repeat": 1,
+    "valid_xml": true,
+    "wall_s": 31.37,
+    "warnings": []
+   },
+   {
+    "aspect_err_ink": 0.054026097065228186,
+    "filter": "nearest",
+    "gen_tokens": 883,
+    "image": "geometric_logo",
+    "iou_ink": 0.6683209435607791,
+    "n_paths": 9,
+    "ok": true,
+    "prepared_sha256": [
+     "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597"
+    ],
+    "repeat": 1,
+    "valid_xml": true,
+    "wall_s": 37.61,
+    "warnings": []
+   },
+   {
+    "aspect_err_ink": 0.33333333333333326,
+    "filter": "box",
+    "gen_tokens": 925,
+    "image": "pixelated_icon",
+    "iou_ink": 0.4421674323463331,
+    "n_paths": 10,
+    "ok": true,
+    "prepared_sha256": [
+     "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3"
+    ],
+    "repeat": 1,
+    "valid_xml": true,
+    "wall_s": 17.59,
+    "warnings": []
+   },
+   {
+    "aspect_err_ink": 0.04165326110541632,
+    "filter": "box",
+    "gen_tokens": 444,
+    "image": "geometric_logo",
+    "iou_ink": 0.6813898704358068,
+    "n_paths": 7,
+    "ok": true,
+    "prepared_sha256": [
+     "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597"
+    ],
+    "repeat": 1,
+    "valid_xml": true,
+    "wall_s": 8.11,
+    "warnings": []
+   },
+   {
+    "aspect_err_ink": 0.6676413255360625,
+    "filter": "nearest",
+    "gen_tokens": 1249,
+    "image": "pixelated_icon",
+    "iou_ink": 0.8265668033842557,
+    "n_paths": 20,
+    "ok": true,
+    "prepared_sha256": [
+     "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3"
+    ],
+    "repeat": 2,
+    "valid_xml": true,
+    "wall_s": 47.1,
+    "warnings": []
+   },
+   {
+    "aspect_err_ink": 0.05389491593172051,
+    "filter": "nearest",
+    "gen_tokens": 624,
+    "image": "geometric_logo",
+    "iou_ink": 0.4234440746090561,
+    "n_paths": 8,
+    "ok": true,
+    "prepared_sha256": [
+     "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597"
+    ],
+    "repeat": 2,
+    "valid_xml": true,
+    "wall_s": 32.36,
+    "warnings": []
+   },
+   {
+    "aspect_err_ink": 0.0,
+    "filter": "box",
+    "gen_tokens": 385,
+    "image": "pixelated_icon",
+    "iou_ink": 0.8923313403109776,
+    "n_paths": 6,
+    "ok": true,
+    "prepared_sha256": [
+     "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3"
+    ],
+    "repeat": 2,
+    "valid_xml": true,
+    "wall_s": 6.96,
+    "warnings": []
+   },
+   {
+    "aspect_err_ink": 0.0011709601873536204,
+    "filter": "box",
+    "gen_tokens": 446,
+    "image": "geometric_logo",
+    "iou_ink": 0.8861452179358036,
+    "n_paths": 7,
+    "ok": true,
+    "prepared_sha256": [
+     "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597"
+    ],
+    "repeat": 2,
+    "valid_xml": true,
+    "wall_s": 8.22,
+    "warnings": []
+   }
+  ]
+ },
+ "filter_probe_findings": {
+  "_prepare_raster_signature": "def _prepare_raster(path: str, *, work_dir: str) -> str (scripts/svg_helper.py:1057) \u2014 NO resample kwarg",
+  "blocky_nearest_only": {
+   "geometric_logo": {
+    "nearest_mean_2": 0.545883,
+    "note": "the 'box' rows are byte-identical prompts to 'nearest' and ran in the same session -> prefix-cache hit (wall 7-8 s, no prompt eval); treated as repeat samples, not a filter contrast"
+   },
+   "pixelated_icon": {
+    "nearest_mean_2": 0.854206,
+    "note": "the 'box' rows are byte-identical prompts to 'nearest' and ran in the same session -> prefix-cache hit (wall 7-8 s, no prompt eval); treated as repeat samples, not a filter contrast"
+   }
+  },
+  "blocky_vs_bicubic": {
+   "geometric_logo": {
+    "bicubic_mean_3": 0.882441,
+    "blocky_mean_4": 0.664825,
+    "delta": -0.217616
+   },
+   "pixelated_icon": {
+    "bicubic_mean_3": 0.634813,
+    "blocky_mean_4": 0.760728,
+    "delta": 0.125915
+   }
+  },
+  "nearest_equals_box": true,
+  "note_nearest_box": "verified offline on all four 512x512 corpus images checked: NEAREST and BOX give byte-identical rasters (exact 4x integer upscale => area/BOX replicates pixels like NEAREST); the shipped default equals the published prepared_sha256 (bicubic), so the monkeypatch path is faithful",
+  "prepared_sha_by_filter": {
+   "barchart": {
+    "bicubic_shipped": "2fd0f975f8bc8ad5",
+    "bilinear": "3a8775fed4f11025",
+    "box": "95f7528bd62c6ec5",
+    "lanczos": "ceb8669ff768b9a0",
+    "nearest": "95f7528bd62c6ec5"
+   },
+   "geometric_logo": {
+    "bicubic_shipped": "2b289ef1f44c18e4",
+    "bilinear": "6cf095f9d8875777",
+    "box": "64c128f2b5b17801",
+    "lanczos": "6b7227e74221026a",
+    "nearest": "64c128f2b5b17801"
+   },
+   "pixelated_icon": {
+    "bicubic_shipped": "89c8c5d4f30aa3fe",
+    "bilinear": "94e34ca67ac98df5",
+    "box": "4b0c7126189f0855",
+    "lanczos": "c3f13b4a219dfc2d",
+    "nearest": "4b0c7126189f0855"
+   },
+   "wordmark": {
+    "bicubic_shipped": "ce9f2b2e7d452cf5",
+    "bilinear": "8603cb455c116960",
+    "box": "6de7aa10509ce964",
+    "lanczos": "7a7b29d80933c829",
+    "nearest": "6de7aa10509ce964"
+   }
+  },
+  "same_raster_same_session_deltas": {
+   "geometric_logo": {
+    "r1 nearest vs box (identical raster, same session, temp 0)": 0.013069,
+    "r2 nearest vs box (identical raster, same session, temp 0)": 0.462701
+   },
+   "pixelated_icon": {
+    "r1 nearest vs box (identical raster, same session, temp 0)": 0.439679,
+    "r2 nearest vs box (identical raster, same session, temp 0)": 0.065765
+   }
+  },
+  "verdict": "not resolved: the two requested filters are the same raster, and the blocky-vs-bicubic deltas are inside the same-raster repeat-to-repeat spread (up to 0.46 iou at temp 0)",
+  "why": "both probe images are 512x512 -> exact 4x integer upscale; BOX (area) replicates pixels like NEAREST, so both filters produced the byte-identical raster 4b0c7126189f0855... (pixelated_icon) / 64c128f2b5b17801... (geometric_logo), which does differ from the shipped bicubic raster 89c8c5d4f30aa3fe... / 2b289ef1f44c18e4..."
+ },
+ "filter_probe_stats": {
+  "geometric_logo": {
+   "bicubic_mean": 0.8825,
+   "delta": -0.2604,
+   "exact_one_sided_p": 0.9643,
+   "non_bicubic_mean": 0.6221,
+   "non_bicubic_n": 5,
+   "note": "the same knob moves this image the OTHER way (bicubic wins)"
+  },
+  "method": "one-sided exact permutation on the mean, non-bicubic vs shipped bicubic, per image; samples = independent server sessions at temp 0; probe-v1 'box' rows dropped (same session as their 'nearest' twin AND a byte-identical raster => prefix-cache hit)",
+  "pixelated_icon": {
+   "bicubic_mean": 0.6348,
+   "bicubic_n": 3,
+   "bicubic_values": [
+    0.6167,
+    0.7959,
+    0.4918
+   ],
+   "delta": 0.2491,
+   "exact_one_sided_p": 0.0179,
+   "n_combinations": 56,
+   "non_bicubic_mean": 0.8839,
+   "non_bicubic_n": 5,
+   "non_bicubic_values": [
+    0.8818,
+    0.8266,
+    0.931,
+    0.8982,
+    0.8819
+   ],
+   "separation": "all 5 non-bicubic samples (0.827-0.931) above all 3 bicubic samples (0.492-0.796)"
+  },
+  "verdict": "the raster filter DOES move the pixel-art case (5/5 non-bicubic samples above 3/3 bicubic samples, exact one-sided permutation p=0.018) but costs the smooth-logo case about as much (-0.26), so it is a trade, not a free tuning win; NEAREST and BOX are the SAME raster on this corpus (512->2048 exact 4x upscale)"
+ },
+ "filter_probe_stats_note": "RECOMPUTED: fresh-session samples only",
+ "filter_probe_v2_fresh_session": [
+  {
+   "aspect_err_ink": 0.0,
+   "filter": "nearest",
+   "gen_tokens": 333,
+   "image": "pixelated_icon",
+   "iou_ink": 0.9309831901784568,
+   "ok": true,
+   "prepared_sha256": "4b0c7126189f0855a3405ec754ebb3cbf4e9088e755c1f373ce68201cf6841f3",
+   "session": "fresh",
+   "valid_xml": true,
+   "wall_s": 28.16,
+   "warnings": []
+  },
+  {
+   "aspect_err_ink": 0.05106281276162151,
+   "filter": "nearest",
+   "gen_tokens": 323,
+   "image": "geometric_logo",
+   "iou_ink": 0.4609392782175463,
+   "ok": true,
+   "prepared_sha256": "64c128f2b5b178017c41135282e5a7921accb6a1bed3011a8dae854b34c26597",
+   "session": "fresh",
+   "valid_xml": true,
+   "wall_s": 27.82,
+   "warnings": []
+  },
+  {
+   "aspect_err_ink": 0.0,
+   "filter": "bilinear",
+   "gen_tokens": 1623,
+   "image": "pixelated_icon",
+   "iou_ink": 0.8982465462274176,
+   "ok": true,
+   "prepared_sha256": "94e34ca67ac98df5927357f5617f55e259027320a4651140558d2035212adae0",
+   "session": "fresh",
+   "valid_xml": true,
+   "wall_s": 55.02,
+   "warnings": []
+  },
+  {
+   "aspect_err_ink": 0.013129102844638951,
+   "filter": "bilinear",
+   "gen_tokens": 429,
+   "image": "geometric_logo",
+   "iou_ink": 0.9080651330528386,
+   "ok": true,
+   "prepared_sha256": "6cf095f9d8875777970917c34bbe2a3d10f324e068ecd874b83e371837e3c4b9",
+   "session": "fresh",
+   "valid_xml": true,
+   "wall_s": 29.84,
+   "warnings": []
+  },
+  {
+   "aspect_err_ink": 0.0,
+   "filter": "lanczos",
+   "gen_tokens": 680,
+   "image": "pixelated_icon",
+   "iou_ink": 0.8818561215848141,
+   "ok": true,
+   "prepared_sha256": "c3f13b4a219dfc2d156a0ecc7236086eea878e42a226a55d797261cfdce56ac2",
+   "session": "fresh",
+   "valid_xml": true,
+   "wall_s": 34.9,
+   "warnings": []
+  },
+  {
+   "aspect_err_ink": 0.02971089221578179,
+   "filter": "lanczos",
+   "gen_tokens": 403,
+   "image": "geometric_logo",
+   "iou_ink": 0.6498039112468086,
+   "ok": true,
+   "prepared_sha256": "6b7227e74221026aab0ff17901ca3b5c9502f87703aadc683476ac04b9473cdb",
+   "session": "fresh",
+   "valid_xml": true,
+   "wall_s": 29.88,
+   "warnings": []
+  }
+ ],
+ "flash_attn_probe": {
+  "auto_with_q8_v_cache": "enabled (log: 'enabling flash_attn since it is required for quantized V cache'; 'warmup: flash attention is enabled')",
+  "consequence": "as long as --cache-type-v q8_0 stays in scripts/start_svg_server.sh, the f16 rel-pos mask branch is ALWAYS live, so the 6436 MiB graph (not 18868) is the shipping number",
+  "explicit_off": "server REFUSES to start: 'quantized V cache requires flash_attn to be enabled' (${TMP}/faoff/out.log, B4 + shipping argv with SVG_FLASH_ATTN=off)"
+ },
+ "generated_by": "${TMP}/build_final_head2head.py",
+ "iou_by_arm_image_repeat": {
+  "V_A": {
+   "barchart": {
+    "1": 0.9885468733143946,
+    "2": 0.9929386693635772,
+    "3": 0.9866686066602405
+   },
+   "geometric_logo": {
+    "1": 0.9055515896985339,
+    "2": 0.9169535761883607,
+    "3": 0.8248169414739503
+   },
+   "icon_ring": {
+    "1": 0.9304724427783081,
+    "2": 0.9513156644818087,
+    "3": 0.7870108465667387
+   },
+   "nested_shapes": {
+    "1": 0.8605544623375233,
+    "2": 0.8991591856478254,
+    "3": 0.809704451972677
+   },
+   "pixelated_icon": {
+    "1": 0.6167279556825176,
+    "2": 0.7958621998671349,
+    "3": 0.49184998674794594
+   },
+   "wordmark": {
+    "1": 0.311613475177305,
+    "2": 0.3685136323658751,
+    "3": 0.311613475177305
+   }
+  },
+  "V_U": {
+   "barchart": {
+    "1": 0.354176079033764,
+    "2": 0.8944709263920876,
+    "3": 0.4998616041879776
+   },
+   "geometric_logo": {
+    "1": 0.8409982946701675,
+    "2": 0.4749162372102108,
+    "3": 0.4224697304167503
+   },
+   "icon_ring": {
+    "1": 0.32179095092462917,
+    "2": 0.5993430240563347,
+    "3": 0.5585502155516525
+   },
+   "nested_shapes": {
+    "1": 0.8637595740835986,
+    "2": 0.835747613036413,
+    "3": 0.7393211545755992
+   },
+   "pixelated_icon": {
+    "1": 0.7795872786915757,
+    "2": 0.8919638434868747,
+    "3": 0.8815367625423683
+   },
+   "wordmark": {
+    "1": 0.6657796700372539,
+    "2": 0.29590488771466317,
+    "3": 0.33085988651243997
+   }
+  },
+  "V_UM": {
+   "barchart": {
+    "1": 0.8286258941219679,
+    "2": 0.8714263477403622,
+    "3": 0.6841029697748772
+   },
+   "geometric_logo": {
+    "1": 0.8819799382294258,
+    "2": 0.8124933743241811,
+    "3": 0.656800816484153
+   },
+   "icon_ring": {
+    "1": 0.883362149221971,
+    "2": 0.6944183620239959,
+    "3": 0.20409112716805025
+   },
+   "nested_shapes": {
+    "1": 0.8253059116431826,
+    "2": 0.6817832354511479,
+    "3": 0.7406873317083753
+   },
+   "pixelated_icon": {
+    "1": 0.4968929439259569,
+    "2": 0.815525629441404,
+    "3": 0.4915161466885605
+   },
+   "wordmark": {
+    "1": 0.3415525114155251,
+    "2": 0.32540045766590386,
+    "3": 0.6220718375845914
+   }
+  }
+ },
+ "iou_mean_of_medians": {
+  "V_A": 0.768911,
+  "V_U": 0.596912,
+  "V_UM": 0.652445
+ },
+ "iou_mean_over_18": {
+  "V_A": 0.763882,
+  "V_U": 0.625058,
+  "V_UM": 0.65878
+ },
+ "iou_median_by_arm_image": {
+  "V_A": {
+   "barchart": 0.9885468733143946,
+   "geometric_logo": 0.9055515896985339,
+   "icon_ring": 0.9304724427783081,
+   "nested_shapes": 0.8605544623375233,
+   "pixelated_icon": 0.6167279556825176,
+   "wordmark": 0.311613475177305
+  },
+  "V_U": {
+   "barchart": 0.4998616041879776,
+   "geometric_logo": 0.4749162372102108,
+   "icon_ring": 0.5585502155516525,
+   "nested_shapes": 0.835747613036413,
+   "pixelated_icon": 0.8815367625423683,
+   "wordmark": 0.33085988651243997
+  },
+  "V_UM": {
+   "barchart": 0.8286258941219679,
+   "geometric_logo": 0.8124933743241811,
+   "icon_ring": 0.6944183620239959,
+   "nested_shapes": 0.7406873317083753,
+   "pixelated_icon": 0.4968929439259569,
+   "wordmark": 0.3415525114155251
+  }
+ },
+ "measured_footprint_gib": {
+  "A_B4_2048": {
+   "mtmd_buffer_gib": 6.29,
+   "peak_rss": [
+    11.72,
+    11.79
+   ],
+   "peak_vmhwm": [
+    11.77,
+    11.84
+   ]
+  },
+  "UM_B3p_upstream_maxq": {
+   "mtmd_buffer_gib": 1.18,
+   "peak_rss": [
+    7.18,
+    7.2
+   ],
+   "peak_vmhwm": [
+    7.21,
+    7.23
+   ]
+  },
+  "U_B3p_upstream_q8": {
+   "mtmd_buffer_gib": 1.18,
+   "peak_rss": [
+    7.87,
+    7.86
+   ],
+   "peak_vmhwm": [
+    7.91,
+    7.9
+   ]
+  }
+ },
+ "measured_ram_gib": {
+  "mem_r2.csv": {
+   "1845090": {
+    "min_mem_available_gib": 34.97,
+    "peak_rss_gib": 11.72,
+    "peak_vmhwm_gib": 11.77
+   },
+   "1846962": {
+    "min_mem_available_gib": 39.11,
+    "peak_rss_gib": 7.87,
+    "peak_vmhwm_gib": 7.91
+   },
+   "1848985": {
+    "min_mem_available_gib": 39.93,
+    "peak_rss_gib": 7.18,
+    "peak_vmhwm_gib": 7.21
+   }
+  },
+  "mem_r3.csv": {
+   "1851846": {
+    "min_mem_available_gib": 33.86,
+    "peak_rss_gib": 11.79,
+    "peak_vmhwm_gib": 11.84
+   },
+   "1855074": {
+    "min_mem_available_gib": 36.96,
+    "peak_rss_gib": 7.86,
+    "peak_vmhwm_gib": 7.9
+   },
+   "1857169": {
+    "min_mem_available_gib": 36.69,
+    "peak_rss_gib": 7.2,
+    "peak_vmhwm_gib": 7.23
+   },
+   "1860353": {
+    "min_mem_available_gib": 34.5,
+    "peak_rss_gib": 11.45,
+    "peak_vmhwm_gib": 11.51
+   },
+   "1861398": {
+    "min_mem_available_gib": 34.6,
+    "peak_rss_gib": 11.44,
+    "peak_vmhwm_gib": 11.49
+   }
+  }
+ },
+ "method": {
+  "fairness": "every arm sent byte-identical prepared 2048-px rasters (prepared_sha256)",
+  "noise": "per-image iou_ink at temp 0 moves by the amounts in noise_quant (multi-threaded CPU reduction order); only aggregate means carry resolution",
+  "repeats": 3,
+  "session": "one fresh server session per (arm, repeat) - repeats inside one session are automatic-prefix-cache hits (prompt_eval 21.0 s -> 0.02 s) and measure nothing"
+ },
+ "model_label": "baidu/Unlimited-SVG (our 2048-view helper vs upstream's shipped preset)",
+ "model_path": "Synchopate-Unlimited-SVG-Q8_0.gguf",
+ "noise_quant": {
+  "V_A": {
+   "mean_within_arm_repeat_spread": 0.118847,
+   "per_image": {
+    "barchart": {
+     "max_abs_delta": 0.00627,
+     "values": [
+      0.9885468733143946,
+      0.9929386693635772,
+      0.9866686066602405
+     ]
+    },
+    "geometric_logo": {
+     "max_abs_delta": 0.092137,
+     "values": [
+      0.9055515896985339,
+      0.9169535761883607,
+      0.8248169414739503
+     ]
+    },
+    "icon_ring": {
+     "max_abs_delta": 0.164305,
+     "values": [
+      0.9304724427783081,
+      0.9513156644818087,
+      0.7870108465667387
+     ]
+    },
+    "nested_shapes": {
+     "max_abs_delta": 0.089455,
+     "values": [
+      0.8605544623375233,
+      0.8991591856478254,
+      0.809704451972677
+     ]
+    },
+    "pixelated_icon": {
+     "max_abs_delta": 0.304012,
+     "values": [
+      0.6167279556825176,
+      0.7958621998671349,
+      0.49184998674794594
+     ]
+    },
+    "wordmark": {
+     "max_abs_delta": 0.0569,
+     "values": [
+      0.311613475177305,
+      0.3685136323658751,
+      0.311613475177305
+     ]
+    }
+   },
+   "worst_within_arm_repeat_spread": 0.304012
+  },
+  "V_U": {
+   "mean_within_arm_repeat_spread": 0.307178,
+   "per_image": {
+    "barchart": {
+     "max_abs_delta": 0.540295,
+     "values": [
+      0.354176079033764,
+      0.8944709263920876,
+      0.4998616041879776
+     ]
+    },
+    "geometric_logo": {
+     "max_abs_delta": 0.418529,
+     "values": [
+      0.8409982946701675,
+      0.4749162372102108,
+      0.4224697304167503
+     ]
+    },
+    "icon_ring": {
+     "max_abs_delta": 0.277552,
+     "values": [
+      0.32179095092462917,
+      0.5993430240563347,
+      0.5585502155516525
+     ]
+    },
+    "nested_shapes": {
+     "max_abs_delta": 0.124438,
+     "values": [
+      0.8637595740835986,
+      0.835747613036413,
+      0.7393211545755992
+     ]
+    },
+    "pixelated_icon": {
+     "max_abs_delta": 0.112377,
+     "values": [
+      0.7795872786915757,
+      0.8919638434868747,
+      0.8815367625423683
+     ]
+    },
+    "wordmark": {
+     "max_abs_delta": 0.369875,
+     "values": [
+      0.6657796700372539,
+      0.29590488771466317,
+      0.33085988651243997
+     ]
+    }
+   },
+   "worst_within_arm_repeat_spread": 0.540295
+  },
+  "V_UM": {
+   "mean_within_arm_repeat_spread": 0.309329,
+   "per_image": {
+    "barchart": {
+     "max_abs_delta": 0.187323,
+     "values": [
+      0.8286258941219679,
+      0.8714263477403622,
+      0.6841029697748772
+     ]
+    },
+    "geometric_logo": {
+     "max_abs_delta": 0.225179,
+     "values": [
+      0.8819799382294258,
+      0.8124933743241811,
+      0.656800816484153
+     ]
+    },
+    "icon_ring": {
+     "max_abs_delta": 0.679271,
+     "values": [
+      0.883362149221971,
+      0.6944183620239959,
+      0.20409112716805025
+     ]
+    },
+    "nested_shapes": {
+     "max_abs_delta": 0.143523,
+     "values": [
+      0.8253059116431826,
+      0.6817832354511479,
+      0.7406873317083753
+     ]
+    },
+    "pixelated_icon": {
+     "max_abs_delta": 0.324009,
+     "values": [
+      0.4968929439259569,
+      0.815525629441404,
+      0.4915161466885605
+     ]
+    },
+    "wordmark": {
+     "max_abs_delta": 0.296671,
+     "values": [
+      0.3415525114155251,
+      0.32540045766590386,
+      0.6220718375845914
+     ]
+    }
+   },
+   "worst_within_arm_repeat_spread": 0.679271
+  }
+ },
+ "notes": [
+  "published V_U/V_UM/V_A numbers in benchmarks/results/unlimited_svg_upstream_vs_local_v1.json came from the -march=znver5/native builds (llama-server-modchip-v33 sha 57d24461ffa887a2..., llama-server-modchip-svg sha a3e8b816fe28be4e...); this run uses the portable B4/B3p binaries only",
+  "flash_attn: every arm ran --flash-attn auto and every server log shows 'enabling flash_attn since it is required for quantized V cache' + 'warmup: flash attention is enabled' -> the f16 mask branch IS live for the shipping arm",
+  "V_U repeat-1/wordmark lost its print_timing block to a log-cursor race (prompt_eval_s=0); that row is excluded from the cost means (n=17) but kept for iou",
+  "jinja arms' rendered prompt (server /slots, temp 0): '<begin_of_sentence>\\n SVG:' \u2014 the text after the image is the same ' SVG' suffix every arm sends; the upstream template only adds a newline before the image",
+  "prepared_sha256 is recomputed by re-running svg_helper._prepare_raster on the same source bytes (bench_unlimited_svg.py:896); the filter probe hashed the file the real generation path actually wrote and got the same digest for the bicubic case (89c8c5d4f30aa3fe for pixelated_icon)"
+ ],
+ "paired": {
+  "A_vs_U": {
+   "mean_of_median_delta": 0.171999,
+   "mean_paired_delta_18": 0.138824,
+   "n": 18,
+   "noise_quant_worst_of_pair": 0.540295,
+   "per_image_median_deltas": {
+    "barchart": 0.488685,
+    "geometric_logo": 0.430635,
+    "icon_ring": 0.371922,
+    "nested_shapes": 0.024807,
+    "pixelated_icon": -0.264809,
+    "wordmark": -0.019246
+   },
+   "sd": 0.300773,
+   "se": 0.070893,
+   "t": 1.958,
+   "wins": 12
+  },
+  "A_vs_UM": {
+   "mean_of_median_delta": 0.116466,
+   "mean_paired_delta_18": 0.105102,
+   "n": 18,
+   "noise_quant_worst_of_pair": 0.679271,
+   "per_image_median_deltas": {
+    "barchart": 0.159921,
+    "geometric_logo": 0.093058,
+    "icon_ring": 0.236054,
+    "nested_shapes": 0.119867,
+    "pixelated_icon": 0.119835,
+    "wordmark": -0.029939
+   },
+   "sd": 0.179526,
+   "se": 0.042315,
+   "t": 2.484,
+   "wins": 15
+  },
+  "U_vs_UM": {
+   "mean_of_median_delta": -0.055533,
+   "mean_paired_delta_18": -0.033722,
+   "n": 18,
+   "noise_quant_worst_of_pair": 0.679271,
+   "per_image_median_deltas": {
+    "barchart": -0.328764,
+    "geometric_logo": -0.337577,
+    "icon_ring": -0.135868,
+    "nested_shapes": 0.09506,
+    "pixelated_icon": 0.384644,
+    "wordmark": -0.010693
+   },
+   "sd": 0.277972,
+   "se": 0.065519,
+   "t": -0.515,
+   "wins": 8
+  }
+ },
+ "per_generation": [
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0025412960609910717,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 4.96,
+   "decode_tps": 56.65,
+   "error": "",
+   "gen_tokens": 281,
+   "has_close_tag": true,
+   "iou_ink": 0.9885468733143946,
+   "mae_luma": 0.003296990488089767,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 21.05,
+   "prompt_tokens": 1061,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 656,
+   "svg_sha256": "da419bb79dc6e8ae3c4ede255623428cfd9f0060fbe5f7d8cbad94624d9dab05",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 26.13,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.002212389380530998,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 6.92,
+   "decode_tps": 59.39,
+   "error": "",
+   "gen_tokens": 411,
+   "has_close_tag": true,
+   "iou_ink": 0.9055515896985339,
+   "mae_luma": 0.012480417887369791,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 20.61,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 948,
+   "svg_sha256": "9f0c68b7ebd7658d54ae4c5b4285f639441c47a0ad4e448a7b8be3657aa260fc",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 27.71,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 7.15,
+   "decode_tps": 57.06,
+   "error": "",
+   "gen_tokens": 408,
+   "has_close_tag": true,
+   "iou_ink": 0.9304724427783081,
+   "mae_luma": 0.0073395672966452205,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 3,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 20.5,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 1199,
+   "svg_sha256": "d629bb71e077529cf47eaf2e674af7fac748666da943a0451c535304fbca1ffd",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 27.8,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.008852617885786519,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 25.72,
+   "decode_tps": 50.27,
+   "error": "",
+   "gen_tokens": 1293,
+   "has_close_tag": true,
+   "iou_ink": 0.8605544623375233,
+   "mae_luma": 0.05698070152133119,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 29,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 21.25,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 3194,
+   "svg_sha256": "3eedcc3ef12f180463304c6a3cebcdf7ac34a09cc8f24bad596aa8f003f327e7",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 47.18,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 12.39,
+   "decode_tps": 54.56,
+   "error": "",
+   "gen_tokens": 676,
+   "has_close_tag": true,
+   "iou_ink": 0.6167279556825176,
+   "mae_luma": 0.20426795809876686,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 11,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 21.15,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 1472,
+   "svg_sha256": "7981bd24e14ef200434a3de3b89c84ccb84dcdca37bdc31de00addc8d56a8da0",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 33.68,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 1.96,
+   "decode_tps": 52.55,
+   "error": "",
+   "gen_tokens": 103,
+   "has_close_tag": true,
+   "iou_ink": 0.311613475177305,
+   "mae_luma": 0.005135854085286458,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 20.96,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 337,
+   "svg_sha256": "869de87f7db39aa206f003873d9e1a9dbcf80043a8dd76aefba7f76f574145cf",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 23.02,
+   "warnings": []
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.008917197452229297,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 6.56,
+   "decode_tps": 50.91,
+   "error": "",
+   "gen_tokens": 334,
+   "has_close_tag": true,
+   "iou_ink": 0.354176079033764,
+   "mae_luma": 0.10179567524031097,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 12,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 20.48,
+   "prompt_tokens": 1917,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 799,
+   "svg_sha256": "145645317a09d65a4af171e38410894d009befe2bbcab94d4b537f07f27dcd6d",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 27.19,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.014907124504345223,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 7.64,
+   "decode_tps": 50.65,
+   "error": "",
+   "gen_tokens": 387,
+   "has_close_tag": true,
+   "iou_ink": 0.8409982946701675,
+   "mae_luma": 0.02237432143267463,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 6,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 20.09,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 871,
+   "svg_sha256": "e296596958b5020c7b4a98d7e32a45283428fd5c0dbe04b73516686668347c4e",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 27.97,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.12714780062351705,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 8.39,
+   "decode_tps": 49.34,
+   "error": "",
+   "gen_tokens": 414,
+   "has_close_tag": true,
+   "iou_ink": 0.32179095092462917,
+   "mae_luma": 0.16395983228496477,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 3,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 20.05,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 1211,
+   "svg_sha256": "dc9640645cd68bc48b8549e0aebe4371d4737cf383eb7c4e3db080a1f23012d4",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.65,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.0006906338506120545,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 45.13,
+   "decode_tps": 44.25,
+   "error": "",
+   "gen_tokens": 1997,
+   "has_close_tag": true,
+   "iou_ink": 0.8637595740835986,
+   "mae_luma": 0.06278879502240349,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 34,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 20.1,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 4597,
+   "svg_sha256": "640b6230349024236de18ba35ce1ea46532a4f58900dee775f1ee5f799b22078",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 65.49,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 13.51,
+   "decode_tps": 49.44,
+   "error": "",
+   "gen_tokens": 668,
+   "has_close_tag": true,
+   "iou_ink": 0.7795872786915757,
+   "mae_luma": 0.2085589240579044,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 12,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 20.13,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 1616,
+   "svg_sha256": "69d913fdd3e638d9da1026965eba97fbef50c566198dd26539074be504cac214",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 33.83,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 0.0,
+   "decode_tps": 0.0,
+   "error": "",
+   "gen_tokens": 101,
+   "has_close_tag": true,
+   "iou_ink": 0.6657796700372539,
+   "mae_luma": 0.002260305367264093,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 0.0,
+   "prompt_tokens": 0,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 329,
+   "svg_sha256": "d498d10c314e3cda05dd874415a445f11c157f8817c77f206615811a24404c9f",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 22.23,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.0025445292620864812,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 4.36,
+   "decode_tps": 53.67,
+   "error": "",
+   "gen_tokens": 234,
+   "has_close_tag": true,
+   "iou_ink": 0.8286258941219679,
+   "mae_luma": 0.027990049474379594,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 21.22,
+   "prompt_tokens": 1917,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 577,
+   "svg_sha256": "045aafb67bb929bb28b2e33b86db4450d1260e42aeb3c88e61dd7fb440492913",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 25.73,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.013818624089432942,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 7.78,
+   "decode_tps": 52.96,
+   "error": "",
+   "gen_tokens": 412,
+   "has_close_tag": true,
+   "iou_ink": 0.8819799382294258,
+   "mae_luma": 0.01645506316540288,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 21.03,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 996,
+   "svg_sha256": "338941d2770f08c6634a5b4594e5d5aa36255411cbf2a1612b3a8d2f7b461275",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 29.06,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 7.49,
+   "decode_tps": 53.54,
+   "error": "",
+   "gen_tokens": 401,
+   "has_close_tag": true,
+   "iou_ink": 0.883362149221971,
+   "mae_luma": 0.016058708639705883,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 3,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 21.11,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 1182,
+   "svg_sha256": "7c15ed838dbaf4f2f455ba9e520599339920f7c154fe6cf296de48c7a5351397",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.81,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.04567541302235191,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 26.54,
+   "decode_tps": 49.51,
+   "error": "",
+   "gen_tokens": 1314,
+   "has_close_tag": true,
+   "iou_ink": 0.8253059116431826,
+   "mae_luma": 0.07211498185700062,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 31,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 21.04,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 3231,
+   "svg_sha256": "82ee60599fbb2c447aa11700972202276809541e07ea2e5ee6dc37b967273b36",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 47.83,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 27.56,
+   "decode_tps": 48.98,
+   "error": "",
+   "gen_tokens": 1350,
+   "has_close_tag": true,
+   "iou_ink": 0.4968929439259569,
+   "mae_luma": 0.23089315377029718,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 14,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 21.05,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 2934,
+   "svg_sha256": "0c5a97a143a1083f88d762ae517b8f3f953ee6137bf1374b831633158d2436b7",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 48.81,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 1.82,
+   "decode_tps": 56.04,
+   "error": "",
+   "gen_tokens": 102,
+   "has_close_tag": true,
+   "iou_ink": 0.3415525114155251,
+   "mae_luma": 0.004691329656862745,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 21.1,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 1,
+   "svg_bytes": 332,
+   "svg_sha256": "15ee2d7a6838191e6cf01f3a25b68b0889960a5e6bde56bf8b6250a1aabb23d6",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 23.09,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0025412960609910717,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 3.86,
+   "decode_tps": 56.74,
+   "error": "",
+   "gen_tokens": 219,
+   "has_close_tag": true,
+   "iou_ink": 0.9929386693635772,
+   "mae_luma": 0.003316318287568934,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 21.05,
+   "prompt_tokens": 1061,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 540,
+   "svg_sha256": "af29b287bb4497770a9818810d1b6e06d7e3dafc3e28cb6ae6628cd4cf968c4f",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 25.03,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 7.64,
+   "decode_tps": 55.1,
+   "error": "",
+   "gen_tokens": 421,
+   "has_close_tag": true,
+   "iou_ink": 0.9169535761883607,
+   "mae_luma": 0.00972453098671109,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 20.98,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 982,
+   "svg_sha256": "e3e897bbf6a4f20d7a7349fb055f1b6a3e632b37cbafd51922204344fec54fb5",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.81,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 7.06,
+   "decode_tps": 54.96,
+   "error": "",
+   "gen_tokens": 388,
+   "has_close_tag": true,
+   "iou_ink": 0.9513156644818087,
+   "mae_luma": 0.006328956753599877,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 14,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 20.95,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 872,
+   "svg_sha256": "f3da62eccffa5f14b8f17bb1abb3a450295c433e74850d93be437ad059ce6169",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.18,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.004421077057418957,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 23.36,
+   "decode_tps": 50.98,
+   "error": "",
+   "gen_tokens": 1191,
+   "has_close_tag": true,
+   "iou_ink": 0.8991591856478254,
+   "mae_luma": 0.06316846959731158,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 24,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 21.13,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 2884,
+   "svg_sha256": "04618a3d6db02bb10b4a045579c504a5da83033ec85d9414d3923c5477923bdb",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 44.69,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 15.11,
+   "decode_tps": 53.21,
+   "error": "",
+   "gen_tokens": 804,
+   "has_close_tag": true,
+   "iou_ink": 0.7958621998671349,
+   "mae_luma": 0.25799663768095127,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 11,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 20.94,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 2167,
+   "svg_sha256": "321df4cce20501b3ea74d4b9f0a5b2b60a6dd80766143205007d5e6ddff44447",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 36.19,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 1.79,
+   "decode_tps": 57.54,
+   "error": "",
+   "gen_tokens": 103,
+   "has_close_tag": true,
+   "iou_ink": 0.3685136323658751,
+   "mae_luma": 0.00467370725145527,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 20.95,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 337,
+   "svg_sha256": "609fd524e87eb0297f693c19fe52bc18b1bfbfa6a3dfc96e0371542027e6ff05",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 22.85,
+   "warnings": []
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.0025445292620864812,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 4.61,
+   "decode_tps": 50.76,
+   "error": "",
+   "gen_tokens": 234,
+   "has_close_tag": true,
+   "iou_ink": 0.8944709263920876,
+   "mae_luma": 0.017813274907130822,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 20.14,
+   "prompt_tokens": 1917,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 557,
+   "svg_sha256": "bc3017c0729223d8c057fd10b406949f67c90049ef6bf7d7441d99790bd539ad",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 24.91,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.04165326110541632,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 8.91,
+   "decode_tps": 48.37,
+   "error": "",
+   "gen_tokens": 431,
+   "has_close_tag": true,
+   "iou_ink": 0.4749162372102108,
+   "mae_luma": 0.11445385802025888,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 20.11,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 998,
+   "svg_sha256": "e5e611a86755771a5204ef9db4be2fb36dd72df1061a14d1357b246b1e97658a",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 29.27,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 13.45,
+   "decode_tps": 47.73,
+   "error": "",
+   "gen_tokens": 642,
+   "has_close_tag": true,
+   "iou_ink": 0.5993430240563347,
+   "mae_luma": 0.0699832093481924,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 19,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 20.25,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 1509,
+   "svg_sha256": "7f31f96fbcd3ad29b3393c41482ffd6bbf696e90a46631cbab2bb38d8f804635",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 33.91,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.005995254257651796,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 34.85,
+   "decode_tps": 45.94,
+   "error": "",
+   "gen_tokens": 1601,
+   "has_close_tag": true,
+   "iou_ink": 0.835747613036413,
+   "mae_luma": 0.06683457318474265,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 32,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 20.08,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 3868,
+   "svg_sha256": "234e9d706aedfa32c2a8ce0c02423f34715c9f6d938c64176c43df080f3aefc7",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 55.19,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.0390625,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 10.79,
+   "decode_tps": 48.38,
+   "error": "",
+   "gen_tokens": 522,
+   "has_close_tag": true,
+   "iou_ink": 0.8919638434868747,
+   "mae_luma": 0.12982116400026808,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 20.15,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 1313,
+   "svg_sha256": "bcde769f2016cf957d32f9d4fe0a09f33d733bb93875d823932997611caee5d1",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 31.13,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 2.02,
+   "decode_tps": 50.5,
+   "error": "",
+   "gen_tokens": 102,
+   "has_close_tag": true,
+   "iou_ink": 0.29590488771466317,
+   "mae_luma": 0.005304658179189644,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 20.02,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 334,
+   "svg_sha256": "f5ec915334d6db8ad3d63f3cfad6f10bdb3723dd675225b5b4517f45562b8973",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 22.2,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.0012755102040816757,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 4.45,
+   "decode_tps": 53.93,
+   "error": "",
+   "gen_tokens": 240,
+   "has_close_tag": true,
+   "iou_ink": 0.8714263477403622,
+   "mae_luma": 0.022713605095358455,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 21.04,
+   "prompt_tokens": 1917,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 585,
+   "svg_sha256": "afe9898fcf929a9d70a4b7c91891af9bc894a929570b85cf490420e808e0e4a3",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 25.65,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.06753353649574237,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 7.59,
+   "decode_tps": 53.1,
+   "error": "",
+   "gen_tokens": 403,
+   "has_close_tag": true,
+   "iou_ink": 0.8124933743241811,
+   "mae_luma": 0.025589707318474264,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 20.98,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 977,
+   "svg_sha256": "32bdcc16359abc0b8b3b53fb47f3e6b3e75ae3f25db9a67483e4ef678ac7a45b",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.81,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.07327426435719908,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 7.37,
+   "decode_tps": 53.6,
+   "error": "",
+   "gen_tokens": 395,
+   "has_close_tag": true,
+   "iou_ink": 0.6944183620239959,
+   "mae_luma": 0.054412318210975794,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 2,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 21.07,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 1186,
+   "svg_sha256": "ac91459e6978692bdf89c9f7b9d54318ac7e065e0ffd0cee49145b7677e6ea4a",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.66,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.25297805326170186,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 33.59,
+   "decode_tps": 48.53,
+   "error": "",
+   "gen_tokens": 1630,
+   "has_close_tag": true,
+   "iou_ink": 0.6817832354511479,
+   "mae_luma": 0.1063185598336014,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 38,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 21.02,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 3764,
+   "svg_sha256": "f174024b74425e505f52561c2e1ef2650ddd2aae89765f1af037d7a59c3f65b0",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 54.87,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.01896207584830334,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 13.36,
+   "decode_tps": 51.42,
+   "error": "",
+   "gen_tokens": 687,
+   "has_close_tag": true,
+   "iou_ink": 0.815525629441404,
+   "mae_luma": 0.13574438656077664,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 11,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 20.93,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 1652,
+   "svg_sha256": "aeb948e7a2d162c8bb151b129696a4d009508eaf0093ab3adb6f6009dec9d115",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 34.48,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 1.94,
+   "decode_tps": 53.09,
+   "error": "",
+   "gen_tokens": 103,
+   "has_close_tag": true,
+   "iou_ink": 0.32540045766590386,
+   "mae_luma": 0.004948170979817709,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 20.98,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 2,
+   "svg_bytes": 340,
+   "svg_sha256": "2ef4444f20a3730dc2bd4db270e08afbd9b2df68bbb2ee80850c608eccd9239c",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 23.08,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0025510204081633514,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 4.16,
+   "decode_tps": 55.77,
+   "error": "",
+   "gen_tokens": 232,
+   "has_close_tag": true,
+   "iou_ink": 0.9866686066602405,
+   "mae_luma": 0.002814827713311887,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 20.99,
+   "prompt_tokens": 1061,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 554,
+   "svg_sha256": "7da2cff7df91cbaf7c5f12c6ef3f1f3fdcb21ac76ff06d1925fe9d16ef424671",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 25.27,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.02389621461429363,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 8.41,
+   "decode_tps": 52.68,
+   "error": "",
+   "gen_tokens": 443,
+   "has_close_tag": true,
+   "iou_ink": 0.8248169414739503,
+   "mae_luma": 0.02339781218884038,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 21.11,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 997,
+   "svg_sha256": "8b200993fb3a35afea78cb7eded749e62b6222dcc08a789cf40a09977955db1d",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 29.7,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.0013513513513514486,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 7.81,
+   "decode_tps": 55.19,
+   "error": "",
+   "gen_tokens": 431,
+   "has_close_tag": true,
+   "iou_ink": 0.7870108465667387,
+   "mae_luma": 0.03228131462545956,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 3,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 20.87,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 1252,
+   "svg_sha256": "a21da851229f4b7144b19326c5c75c61f5cdcca00cd8e9330dd18ca58ff50793",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.85,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.09049893254733363,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 31.68,
+   "decode_tps": 49.46,
+   "error": "",
+   "gen_tokens": 1567,
+   "has_close_tag": true,
+   "iou_ink": 0.809704451972677,
+   "mae_luma": 0.0760964786305147,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 29,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 20.85,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 3889,
+   "svg_sha256": "379961944a7c287663b8f8b28d6be36cfb71f4ba43fb270617ae645e3459d200",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 52.73,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.23076923076923084,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 63.17,
+   "decode_tps": 44.44,
+   "error": "",
+   "gen_tokens": 2807,
+   "has_close_tag": true,
+   "iou_ink": 0.49184998674794594,
+   "mae_luma": 0.3419423122032016,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 32,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 21.17,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 5744,
+   "svg_sha256": "2023703a843d03f4a09638ede19501fb2ee30745465aa0c5e1dbd01e1c84323f",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 84.47,
+   "warnings": []
+  },
+  {
+   "arm": "V_A",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-svg-v33-f16mask",
+   "binary_sha256": "383565284e116a9b4b802b3fbe30264f93889d72024c12c8f9beb441fe485ad9",
+   "decode_s": 1.88,
+   "decode_tps": 54.79,
+   "error": "",
+   "gen_tokens": 103,
+   "has_close_tag": true,
+   "iou_ink": 0.311613475177305,
+   "mae_luma": 0.005135854085286458,
+   "mmproj_sha256": "e4864acef2c780da8da600f49a7d3ba6309e3b96fc47c5e3b65489a4d0cccc04",
+   "model_sha256": "f041a4199cf4349b9d755a6ee9f41d234d068d83df328d0076d42e2b2797ee9c",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 20.9,
+   "prompt_tokens": 1060,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 337,
+   "svg_sha256": "fecaa44761fe3f50cfd50d78de7d8e66c6f6aff38e928f9e0078d9dcaec3a6f4",
+   "temp": 0.0,
+   "template": "passthrough",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 22.9,
+   "warnings": []
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.03694267515923566,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 4.19,
+   "decode_tps": 51.79,
+   "error": "",
+   "gen_tokens": 217,
+   "has_close_tag": true,
+   "iou_ink": 0.4998616041879776,
+   "mae_luma": 0.10218003216911764,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 8,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 20.27,
+   "prompt_tokens": 1917,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 532,
+   "svg_sha256": "85b65cbd993454fa8358b7532e7b440f127808c9773537b4ba4e5bfffa1c5c5d",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 24.61,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.044438816703358475,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 8.28,
+   "decode_tps": 48.79,
+   "error": "",
+   "gen_tokens": 404,
+   "has_close_tag": true,
+   "iou_ink": 0.4224697304167503,
+   "mae_luma": 0.1098620096842448,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 20.15,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 940,
+   "svg_sha256": "d896bffeb8a1f76b0d29298f0f5957258e828f7747a89c82249a8b9843969e1e",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.66,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.09372444936756841,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 8.28,
+   "decode_tps": 49.88,
+   "error": "",
+   "gen_tokens": 413,
+   "has_close_tag": true,
+   "iou_ink": 0.5585502155516525,
+   "mae_luma": 0.09341266108494178,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 3,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 20.39,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 1212,
+   "svg_sha256": "b8588446b770f7fc7f642977d0c3a6324b6c9bddf95c3c42e96210c23b74133a",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 28.9,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.016047605791195525,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 27.39,
+   "decode_tps": 45.05,
+   "error": "",
+   "gen_tokens": 1234,
+   "has_close_tag": true,
+   "iou_ink": 0.7393211545755992,
+   "mae_luma": 0.08927426805683211,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 30,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 20.34,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 2884,
+   "svg_sha256": "7867c54a348fc5dc88975311b2cae17e80d46dad8a778ecb029fa33c9fecf6c3",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 47.99,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 16.52,
+   "decode_tps": 48.06,
+   "error": "",
+   "gen_tokens": 794,
+   "has_close_tag": true,
+   "iou_ink": 0.8815367625423683,
+   "mae_luma": 0.103003677667356,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 12,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 20.24,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 1874,
+   "svg_sha256": "18d76dc94192084b9f06e89f8b8170a5efb3598adfd83dd7047211e196637181",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 36.95,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_U",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 1.99,
+   "decode_tps": 51.76,
+   "error": "",
+   "gen_tokens": 103,
+   "has_close_tag": true,
+   "iou_ink": 0.33085988651243997,
+   "mae_luma": 0.005118575750612745,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "40aea257868f8cd959f424b3315652e450ac2592828b4dbc0f543ab95b1096cc",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 20.25,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 340,
+   "svg_sha256": "4dcc9d6057c07fcd5ddf8d9712e1cc0c694d9da0465c474cbb4ac28256be2ea1",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 22.4,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.03136308805790111,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 5.09,
+   "decode_tps": 54.03,
+   "error": "",
+   "gen_tokens": 275,
+   "has_close_tag": true,
+   "iou_ink": 0.6841029697748772,
+   "mae_luma": 0.05271968467562806,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 10,
+   "name": "barchart",
+   "prepared_sha256": "2fd0f975f8bc8ad5db5c5f0571972a6737a72260811e7ba479f1dbfd58a4792f",
+   "prompt_eval_s": 21.3,
+   "prompt_tokens": 1917,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 658,
+   "svg_sha256": "174fd7dedae143d80a5968559b5e0ea3e48dd6342b60054b82d1657524ea1a24",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 26.55,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.012804054141671933,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 8.16,
+   "decode_tps": 52.21,
+   "error": "",
+   "gen_tokens": 426,
+   "has_close_tag": true,
+   "iou_ink": 0.656800816484153,
+   "mae_luma": 0.044863502652037375,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 7,
+   "name": "geometric_logo",
+   "prepared_sha256": "2b289ef1f44c18e4a2da92931d89fb108036d809f808c65d27b855ebcba97330",
+   "prompt_eval_s": 21.07,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 1004,
+   "svg_sha256": "f6ea518654d1377a2964c0f5cc9c54755c14a0eb4917d31846555793c0d65ae9",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 29.48,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.13363625069598095,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 6.02,
+   "decode_tps": 53.49,
+   "error": "",
+   "gen_tokens": 322,
+   "has_close_tag": true,
+   "iou_ink": 0.20409112716805025,
+   "mae_luma": 0.18652040070178463,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 3,
+   "name": "icon_ring",
+   "prepared_sha256": "b13b3406ee1cdde0ad4e95214132af8d07cbd58f64d4b765f5f874a461e95b25",
+   "prompt_eval_s": 20.99,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 911,
+   "svg_sha256": "e9aedb48c619e319f23a1fa563237a50dfe1af07be6815f90ba2f82a1a596e61",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 27.24,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.004056795131845832,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 28.72,
+   "decode_tps": 49.2,
+   "error": "",
+   "gen_tokens": 1413,
+   "has_close_tag": true,
+   "iou_ink": 0.7406873317083753,
+   "mae_luma": 0.08263344858206954,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 32,
+   "name": "nested_shapes",
+   "prepared_sha256": "a30f190c3a833cae00f7c389f95cc2511aa1eda962a8db7cbce30b6243156d17",
+   "prompt_eval_s": 21.21,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 3526,
+   "svg_sha256": "505a52f5991e917cdf7c65f70277fbce8e01ed1cb354fe3511e10c96236c7bd3",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 50.19,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.0,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 32.9,
+   "decode_tps": 47.48,
+   "error": "",
+   "gen_tokens": 1562,
+   "has_close_tag": true,
+   "iou_ink": 0.4915161466885605,
+   "mae_luma": 0.30772633272058825,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 17,
+   "name": "pixelated_icon",
+   "prepared_sha256": "89c8c5d4f30aa3fe2e673881da8b4d977b532364b16a80ffdeb5c52fd63e5923",
+   "prompt_eval_s": 21.05,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 3230,
+   "svg_sha256": "f4b99e2274167933af4b4268168d22dbfe84538703819cb9d640bd72ccebe77b",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 54.14,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  },
+  {
+   "arm": "V_UM",
+   "aspect_err_ink": 0.7611940298507462,
+   "binary": "llama-server-modchip-v33-portable",
+   "binary_sha256": "e859d714b405e16991d563d6d4f7552ea0436e82f98070231720235550a2b0c0",
+   "decode_s": 1.82,
+   "decode_tps": 55.49,
+   "error": "",
+   "gen_tokens": 101,
+   "has_close_tag": true,
+   "iou_ink": 0.6220718375845914,
+   "mae_luma": 0.002587441837086397,
+   "mmproj_sha256": "082dc073ece4a1073e26e9669e6ae5a23f18bff750ade11ee67887a0269d30a0",
+   "model_sha256": "282a9b9baa0b9f137f2874d0e5de2055757857027a7b9b905939242bf1f76288",
+   "n_image_elems": 0,
+   "n_paths": 1,
+   "name": "wordmark",
+   "prepared_sha256": "ce9f2b2e7d452cf51b355a01dab7f8d5acbd00d4ae8dea2761a90fa35192ff9e",
+   "prompt_eval_s": 21.03,
+   "prompt_tokens": 1916,
+   "renderer": "rsvg-convert",
+   "repeat": 3,
+   "svg_bytes": 329,
+   "svg_sha256": "370c49bdef42fb5c0046ff63309c62b963a4095f40a87c6fd6382bf7dbb9f908",
+   "temp": 0.0,
+   "template": "jinja",
+   "truncated": false,
+   "truncated_by": "",
+   "valid_xml": true,
+   "wall_s": 23.01,
+   "warnings": [
+    "unexpected_prefix_tokens:1917(expected ~1061)"
+   ]
+  }
+ ],
+ "provenance": {
+  "V_A": {
+   "image_size": 2048,
+   "log_lines": [
+    "0.00.457.706 I load_hparams: image_size:         2048"
+   ],
+   "manifest_check": "ok (2 artefact(s) matched their manifest pin)",
+   "mtmd_cpu_compute_buffer_mib": 6436.22,
+   "tiles": 0,
+   "truncated_of_18": 0,
+   "valid_xml_of_18": 18
+  },
+  "V_U": {
+   "image_size": 1024,
+   "log_lines": [
+    "0.00.438.914 I load_hparams: image_size:         1024",
+    "0.00.438.915 I load_hparams: preproc_tiles:      2 - 32"
+   ],
+   "manifest_check": "not pinned (bench-only artefact)",
+   "mtmd_cpu_compute_buffer_mib": 1213.02,
+   "tiles": 32,
+   "truncated_of_18": 0,
+   "valid_xml_of_18": 18
+  },
+  "V_UM": {
+   "image_size": 1024,
+   "log_lines": [
+    "0.00.381.571 I load_hparams: image_size:         1024",
+    "0.00.381.573 I load_hparams: preproc_tiles:      2 - 32"
+   ],
+   "manifest_check": "not pinned (bench-only artefact)",
+   "mtmd_cpu_compute_buffer_mib": 1213.02,
+   "tiles": 32,
+   "truncated_of_18": 0,
+   "valid_xml_of_18": 18
+  }
+ },
+ "ram_gate_recommendation_note": {
+  "current": {
+   "MIN_FREE_GIB_DEFAULT": 26.0,
+   "REQUEST_GRAPH_GIB_DEFAULT": 18.5,
+   "locators": [
+    "scripts/svg_helper.py:116",
+    "scripts/svg_helper.py:165"
+   ]
+  },
+  "docs_that_pin_the_old_numbers": [
+   "docs/UNLIMITED_SVG_OPTIMIZATIONS.md:246-258",
+   "ARCHITECTURE_PLAN_unlimited-svg-helper.md:422 (notes item 4)",
+   "scripts/svg_helper.py:100-165, 794-821"
+  ],
+  "measured_now": {
+   "helper_peak_rss_gib": 11.79,
+   "mtmd_graph_gib_f16_mask": 6.29
+  },
+  "suggest": {
+   "MIN_FREE_GIB_DEFAULT": "13.0 (= 11.8 peak RSS + ~1.2 margin)",
+   "REQUEST_GRAPH_GIB_DEFAULT": "7.0 (= 6.29 graph + margin)"
+  },
+  "tests_that_pin_the_old_numbers": [
+   "scripts/test_svg_helper.py:339 assertGreater(MIN_FREE_GIB_DEFAULT, 22.9)",
+   "scripts/test_svg_helper.py:340 assertLess(...,30.0)",
+   "scripts/test_svg_helper.py:1019-1022 assertGreaterEqual(REQUEST_GRAPH_GIB_DEFAULT, 18868/1024)",
+   "scripts/test_svg_helper.py:1059 assertIn('18868', error text)"
+  ]
+ },
+ "repo": "${REPO_ROOT}",
+ "schema": 1,
+ "settings": {
+  "cores": "taskset -c 12-15",
+  "flash_attn": "auto",
+  "fresh_server_session_per_repeat": true,
+  "image_deadline_s": 700,
+  "max_tokens": 30000,
+  "mode": "icon",
+  "renderer": "rsvg-convert",
+  "repeats": 3,
+  "sampling": "scripts/start_svg_server.sh argv (top_k,top_p,min_p,temperature; --temp 0 --top-k 0 --top-p 1 --min-p 0 --repeat-penalty 1)",
+  "temp": 0.0,
+  "threads": 4
+ },
+ "supersedes": {
+  "file": "unlimited_svg_upstream_vs_local_v1.json",
+  "why": "v1 ran locally built -march=znver5 binaries; upstream's --prebuilt path ships the portable -march=skylake-avx512 build, and the native build measured 3/12 malformed SVGs and +50% prompt-eval"
+ }
+}
