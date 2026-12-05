@@ -1,0 +1,70 @@
+diff --git a/tools/mtmd/models/deepseekocr.cpp b/tools/mtmd/models/deepseekocr.cpp
+index af69c0332..f56ab597e 100644
+--- a/tools/mtmd/models/deepseekocr.cpp
++++ b/tools/mtmd/models/deepseekocr.cpp
+@@ -201,19 +201,34 @@ ggml_tensor * mtmd_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
+             qr = ggml_permute(ctx0, Q, 0, 2, 1, 3);
+             qr = ggml_reshape_4d(ctx0, ggml_cont(ctx0, qr), d_heads, W, H, B * n_heads);
+ 
++            // [W*H, W*H, n_heads, B] is what the mask becomes below, and the
++            // repeat is what makes it huge: (W*H)^2*n_heads*B elements, i.e.
++            // 16 GiB in F32 at image_size 2048 (W*H = 16384, n_heads = 16) --
++            // that one tensor is the entire vision compute buffer. Flash-attn
++            // consumes the mask as F16 (mtmd-graph.cpp:391-392
++            // build_inp_attn_mask), so drop to F16 on the two rel-pos matmul
++            // outputs, BEFORE the repeat expands them: the F32
++            // [W*H,W*H,n_heads,B] tensor is then never materialised. The F32
++            // path is left alone when flash-attn is off, because build_attn()
++            // passes the mask straight to ggml_soft_max_ext(), which gets the
++            // F32 mask allocated for it (mtmd-graph.cpp:583-600).
++            const bool mask_f16 = flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED;
++
+             rw = ggml_mul_mat(ctx0, rw,
+                               ggml_cont(ctx0, ggml_permute(ctx0, qr, 0, 2, 1, 3))); // [B*n_heads, W, H, W]
++            if (mask_f16) {
++                rw = ggml_cast(ctx0, rw, GGML_TYPE_F16);
++            }
+             rw   = ggml_cont(ctx0, ggml_permute(ctx0, rw, 0, 2, 1, 3)); // [B*n_heads, H, W, W]
+             rw   = ggml_reshape_4d(ctx0, rw, W, 1, W * H, n_heads * B);
+             rw   = ggml_repeat_4d(ctx0, rw, W, H, W * H, n_heads * B);
+             rh   = ggml_mul_mat(ctx0, rh, qr); // [B*n_heads, H, W, H]
++            if (mask_f16) {
++                rh = ggml_cast(ctx0, rh, GGML_TYPE_F16);
++            }
+             rh   = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
+-            mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
++            mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W], F16 under FA
+             mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
+-            // casting mask to F16 only required when flash-attn is enabled
+-            if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+-                mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+-            }
+ 
+             const float scale = 1.0f / sqrtf(static_cast<float>(d_heads));
+ 
+diff --git a/tools/mtmd/mtmd-image.cpp b/tools/mtmd/mtmd-image.cpp
+index c69930f85..031ae4890 100644
+--- a/tools/mtmd/mtmd-image.cpp
++++ b/tools/mtmd/mtmd-image.cpp
+@@ -1670,7 +1670,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_deepseekocr::preprocess(const mtm
+     output.overview.add_viewsep = true;
+ 
+     // if this condition doesn't hold, the output is overview only, no tiles
+-    if (img_size.width > tile_size || img_size.height > tile_size) {
++    if (max_tiles > 0 && (img_size.width > tile_size || img_size.height > tile_size)) {
+         const float           aspect_ratio  = static_cast<float>(img_size.width) / img_size.height;
+         const auto            target_ratios = get_target_ratios();
+         const mtmd_image_size grid =
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 508dfbe94..2cf0f454f 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -1247,6 +1247,8 @@ struct mtmd_model_loader {
+                         // unlimited-ocr shares the v1 projector but tiles up to 32
+                         get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
+                         get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
++                        get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_size, false);
++                        hparams.warmup_image_size = hparams.image_size;
+                         GGML_ASSERT(hparams.preproc_min_tiles >= 0
+                                     && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
+                                     && hparams.preproc_max_tiles <= 256);
