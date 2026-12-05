@@ -107,8 +107,9 @@ CONVERTER="${SCRIPT_DIR}/convert_unlimited_svg.py"
 INSTALLER="${SCRIPT_DIR}/install_svg_helper.sh"
 MANIFEST="${SCRIPT_DIR}/svg_helper_manifest.json"
 ENGINE_BUILDER="${SCRIPT_DIR}/build_svg_engine.sh"
-ENGINE_PATCH_REL="patches/upstream/unlimited-svg-mtmd-v1.patch"
-B12604_SHA="46eb1742db6d2caec1bfa848c5702b1bdcc815e5"
+# the engine pin (base commit + which SVG patch) is NOT repeated here: it is
+# read from `bash scripts/build_svg_engine.sh --print-pins` in emit_manifest(),
+# so the manifest can never stamp a patch the builder does not apply.
 ARTIFACT_SET="unlimited-svg-q8-2048-v1"
 
 BUILD_ROOT="${MODCHIP_BUILD_DIR:-${NVME:-$HOME}/modchip-build}"
@@ -665,10 +666,23 @@ emit_manifest() {
     [[ -f "$OUT_MMPROJ" ]] || die "cannot emit manifest: ${OUT_MMPROJ} missing (run the pipeline first)"
 
     local repo_rev pins_ref pins_oracle pin_source f q8_b q8_s mm_b mm_s tmp
+    local engine_pins engine_patch engine_commit
     repo_rev="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
     [[ "$repo_rev" =~ ^[0-9a-f]{40}$ ]] || die "cannot read this repo's HEAD sha (git is required to stamp converter.repo_rev)"
     pins_ref="$(bash "$INSTALLER" --print-pins ref)"
     pins_oracle="$(bash "$INSTALLER" --print-pins oracle)"
+
+    # engine provenance comes from the builder itself (the single source of
+    # truth for the pin); never transcribed into this file
+    [[ -f "$ENGINE_BUILDER" ]] || die "cannot stamp the engine pin: ${ENGINE_BUILDER} missing"
+    engine_pins="$(bash "$ENGINE_BUILDER" --print-pins)" \
+        || die "could not read the engine pin from: bash ${ENGINE_BUILDER} --print-pins"
+    engine_patch="$(printf '%s' "$engine_pins" | "$CONV_PY" -c 'import json,sys; print(json.load(sys.stdin)["svg_patch"])')" \
+        || die "--print-pins did not report svg_patch"
+    engine_commit="$(printf '%s' "$engine_pins" | "$CONV_PY" -c 'import json,sys; print(json.load(sys.stdin)["commit"])')" \
+        || die "--print-pins did not report commit"
+    [[ -f "${REPO_ROOT}/${engine_patch}" ]] \
+        || die "the engine builder pins ${engine_patch}, which is not in the tree"
 
     # --emit-manifest alone cannot mint a reproducibility verdict: keep the
     # last truth from an existing manifest, else say first_run.
@@ -692,7 +706,7 @@ PYEOF_PS
     tmp="${MANIFEST}.tmp.$$"
     "$CONV_PY" - "$pins_ref" "$pins_oracle" "$repo_rev" "$ARTIFACT_SET" \
         "$CKPT_REPO" "$CKPT_REV" "$CKPT_LICENSE" "$CKPT_SHA256" \
-        "$pin_source" "$NOT_REPRODUCIBLE" "$B12604_SHA" \
+        "$pin_source" "$NOT_REPRODUCIBLE" "$engine_commit" "$engine_patch" \
         "$Q8_NAME" "$q8_b" "$q8_s" "$MMPROJ_NAME" "$mm_b" "$mm_s" \
         > "$tmp" <<'PYEOF_MANIFEST'
 import json, sys
@@ -701,10 +715,10 @@ a = sys.argv[1:]
 ref = json.loads(a[0])
 oracle = json.loads(a[1])
 (repo_rev, artifact_set, ckpt_repo, ckpt_rev, ckpt_license, ckpt_sha,
- pin_source, not_repro, b12604) = a[2:11]
+ pin_source, not_repro, engine_commit, engine_patch) = a[2:12]
 local = [
-    {"file": a[11], "bytes": int(a[12]), "sha256": a[13]},
-    {"file": a[14], "bytes": int(a[15]), "sha256": a[16]},
+    {"file": a[12], "bytes": int(a[13]), "sha256": a[14]},
+    {"file": a[15], "bytes": int(a[16]), "sha256": a[17]},
 ]
 
 
@@ -724,8 +738,11 @@ manifest = {
     "converter": {
         "script": "scripts/convert_unlimited_svg.py",
         "repo_rev": repo_rev,
-        "engine_patch": "patches/upstream/unlimited-svg-mtmd-v1.patch",
-        "b12604": b12604,
+        "engine_patch": engine_patch,
+        # the llama.cpp base commit the engine (and therefore the mmproj's
+        # honoured image_size) was built at; formerly keyed "b12604", which
+        # renamed itself every time the pin moved
+        "engine_commit": engine_commit,
         # pin_source: converter/engine rev taken at build time (git HEAD, not
         # the working tree); "verified_reproducible" = a --verify-reproducible
         # run re-produced both artefacts byte-identically.
@@ -754,7 +771,7 @@ if not_repro == "1":
         ).stdout.splitlines()[0]
     except Exception:
         versions["cmake"] = "absent"
-    versions["llama_cpp"] = b12604
+    versions["llama_cpp"] = engine_commit
     versions["repo_rev"] = repo_rev
     manifest["toolchain_versions"] = versions
     manifest["converter"]["pin_source"] = "first_run"

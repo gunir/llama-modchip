@@ -100,20 +100,25 @@ TEXT_AFTER_IMAGE = " SVG:"
 
 PORT_DEFAULT = 8790
 
-#: RAM gate floor for AUTOSTART.  MEASURED on this host (step 8), from a
-#: clean baseline: MemAvailable fell 48.7 GiB -> 43.7 GiB across a fully warm
-#: mlocked start (scripts/start_svg_server.sh, -lm mlock; model + KV resident
-#: = 5.0 GiB) and further to 25.8 GiB after the FIRST real image request
-#: touched the 2048-px mtmd compute buffer (18868 MiB graph,
-#: step-4 notes item 4).  Total warm+busy footprint = 22.9 GiB.
+#: RAM gate floor for AUTOSTART.  MEASURED on this host against the engine
+#: pin scripts/build_svg_engine.sh --print-pins reports (llama.cpp
+#: 017c3a785 / b12981 + patches/upstream/unlimited-svg-mtmd-v2.patch, the
+#: 3-hunk set whose f16 rel-pos mask shrinks the vision graph to 6436.22 MiB):
+#: one real `./modchip svg run` of a corpus raster, /proc/<server>/status
+#: sampled at 0.25 s.  VmRSS after the mlocked load = 5.20 GiB (model + KV);
+#: the FIRST image request touched the 2048-px mtmd compute buffer and the
+#: process peaked at VmRSS = VmHWM = 11,779,188 kB = 11.23 GiB for the rest of
+#: the trace.  Warm+busy footprint = 11.23 GiB (was 22.9 GiB with the f32
+#: mask; see docs/UNLIMITED_SVG_OPTIMIZATIONS.md §RAM).
 #: NOTE: the plan asked for a measurement *with the ~45-48 GiB chat server
 #: resident*; that is impossible on this box (no chat model is installed
 #: here), so the threshold is measured helper-only — the chat co-residency
 #: case only changes whether the gate PASSES, never the helper's own need.
-#: Threshold = 22.9 GiB measured + ~3.1 GiB margin (generation-phase slack:
-#: thread stacks, 30 K-token batch buffers, page-cache churn) -> 26.0 GiB
-#: (matches the 24-26 GiB the notes predicted).  Override: MODCHIP_SVG_MIN_FREE_GIB.
-MIN_FREE_GIB_DEFAULT = 26.0
+#: Threshold = 11.23 GiB measured + ~1.8 GiB margin (generation-phase slack:
+#: thread stacks, 30 K-token batch buffers, page-cache churn; the same ~15 %
+#: slack the f32-mask figure carried) -> 13.0 GiB.  Override:
+#: MODCHIP_SVG_MIN_FREE_GIB.
+MIN_FREE_GIB_DEFAULT = 13.0
 
 #: idle unload: `start` spawns a reaper that stops a server idle longer than
 #: this (a BUSY server — flock held — is never touched).
@@ -153,16 +158,21 @@ LOG_TAIL_BYTES_DEFAULT = 1 << 20
 EXIT_REFUSE = 75
 
 #: MAJOR 5: the piece of RAM that is NOT yet allocated when a request starts —
-#: the mtmd compute buffer for the 2048-px single view.  MEASURED 18868 MiB
-#: at the 2048 view (1213 MiB at 1024; step-4 notes item 4, re-measured in
-#: step 8: MemAvailable 43.7 GiB -> 25.8 GiB across the FIRST image request).
-#: 18868 MiB = 18.43 GiB, rounded up to 18.5 GiB here.  The launch-time gate
+#: the mtmd compute buffer for the 2048-px single view.  MEASURED 6436.22 MiB
+#: at the 2048 view with patches/upstream/unlimited-svg-mtmd-v2.patch on
+#: 017c3a785/b12981 (the log line `mtmd_context: CPU compute buffer size =
+#: 6436.22 MiB`; 1213.02 MiB is what the same mmproj costs at the unpatched
+#: 1024 view, and 18868.22 MiB is what the 2048 view cost BEFORE the f16
+#: rel-pos-mask hunk).  6436.22 MiB = 6.29 GiB, rounded up to 7.0 GiB here.
+#: It doubles as the "graph already resident" test in request_ram_gate():
+#: post-load RSS is 5.20 GiB, warm RSS 11.23 GiB, so 7.0 separates the two.
+#: The launch-time gate
 #: (MIN_FREE_GIB_DEFAULT) already assumes it; this constant is re-checked at
 #: REQUEST time because `svg start` and the request can be hours apart and a
 #: chat model may have moved in between.  Override: MODCHIP_SVG_MIN_FREE_GIB_REQUEST
 #: (0 disables the request-time gate; there is no launch-time equivalent —
 #: MODCHIP_SVG_MIN_FREE_GIB owns that one).
-REQUEST_GRAPH_GIB_DEFAULT = 18.5
+REQUEST_GRAPH_GIB_DEFAULT = 7.0
 
 #: MINOR 7: the size the CLI/MCP docs promise for the `run --json` envelope
 #: ("<=1.6 KB").  1.6 KiB = 1638.4 B; the code must guarantee 1638 B, so that
@@ -662,7 +672,7 @@ def _launch_server() -> int:
     server pid (the script execs, so bash's pid becomes llama-server's).
 
     Called with run/svg_server.start.lock held (MAJOR 4).  A pid file whose pid
-    is ALIVE is never overwritten: that would orphan a resident ~23 GiB server
+    is ALIVE is never overwritten: that would orphan a resident ~11 GiB server
     that nothing can stop any more (the whole MAJOR 4 failure)."""
     os.makedirs(os.path.dirname(log_path()), exist_ok=True)
     os.makedirs(pid_dir(), exist_ok=True)
@@ -792,8 +802,8 @@ def request_ram_gate() -> None:
     """MAJOR 5: re-check free RAM BEFORE the first POST, not only at start.
 
     The launch-time gate (MIN_FREE_GIB) covers the model + KV; the 2048-px
-    mtmd compute buffer (REQUEST_GRAPH_GIB_DEFAULT, 18868 MiB measured) is
-    only touched by the FIRST IMAGE REQUEST.  `svg start` at 26 GiB free,
+    mtmd compute buffer (REQUEST_GRAPH_GIB_DEFAULT, 6436 MiB measured) is
+    only touched by the FIRST IMAGE REQUEST.  `svg start` at 13 GiB free,
     then `modchip start` (chat, tens of GiB), then `svg run x.png` used to be
     the plan's unguarded "OOM kill of the helper mid-trace" row.
     """
@@ -802,9 +812,9 @@ def request_ram_gate() -> None:
         return  # explicitly disabled via MODCHIP_SVG_MIN_FREE_GIB_REQUEST=0
     rss = _server_rss_gib()
     if rss is not None and rss >= REQUEST_GRAPH_GIB_DEFAULT:
-        # The graph is ALREADY resident — measured RSS ~4.9 GiB right after
-        # load vs 22.5 GiB warm+busy (step 8; re-measured this session), so an
-        # RSS at or above the 18868 MiB buffer can only mean an earlier request
+        # The graph is ALREADY resident — measured RSS 5.20 GiB right after
+        # load vs 11.23 GiB warm+busy, so an
+        # RSS at or above the 6436 MiB buffer can only mean an earlier request
         # in this session already mapped it.  THIS request cannot allocate it
         # a second time, and refusing would be a lie.  The comparison is
         # deliberately against the MEASURED graph size, not against the
@@ -816,8 +826,9 @@ def request_ram_gate() -> None:
         raise HelperError(
             "RAM gate (request time): MemAvailable %.2f GiB < required %.2f "
             "GiB (MODCHIP_SVG_MIN_FREE_GIB_REQUEST). The first image request "
-            "would allocate the 2048-px mtmd compute buffer: 18868 MiB "
-            "(%.2f GiB) measured at the 2048 view, step-4 notes item 4.\n%s"
+            "would allocate the 2048-px mtmd compute buffer: 6436 MiB "
+            "(%.2f GiB) measured at the 2048 view on the pinned engine "
+            "(017c3a785/b12981 + unlimited-svg-mtmd-v2.patch).\n%s"
             % (free, floor, REQUEST_GRAPH_GIB_DEFAULT, HELP_RECLAIM),
             EXIT_REFUSE)
 
@@ -853,7 +864,7 @@ def ensure_svg_server(autostart: bool = True, wait_s: float = 120.0) -> str:
     MAJOR 4: the ABSENT -> launch section runs under run/svg_server.start.lock
     and re-reads the state after taking it, so two overlapping `svg start`
     calls (or a start racing a run) cannot both spawn a server, cannot both
-    write the pid file, and cannot leave an unstoppably-orphaned ~23 GiB server
+    write the pid file, and cannot leave an unstoppably-orphaned ~11 GiB server
     behind."""
     state = svg_server_status()
     if state == "BUSY":

@@ -30,6 +30,17 @@ try:
 except ImportError:
     HAVE_PIL = False
 
+#: MEASURED, not transcribed: VmHWM (== peak VmRSS) of the svg server process
+#: during one real `./modchip svg run` of a corpus raster on the pinned engine
+#: (llama.cpp 017c3a785 / b12981 + patches/upstream/unlimited-svg-mtmd-v2.patch,
+#: portable -march=skylake-avx512 -mavx512vbmi -mavx512vnni, GGML_NATIVE=OFF),
+#: /proc/<pid>/status sampled at 0.25 s: 5.20 GiB after the mlocked load, then
+#: 11,779,188 kB once the first image request touched the 6436 MiB 2048-px mtmd
+#: compute buffer.  The RAM-gate tests derive their expectations from THIS
+#: number, so changing the measurement means changing this constant, and every
+#: gate assertion moves with it (plan §7 step 8, "measured, not guessed").
+MEASURED_WARM_BUSY_KB = 11779188
+
 
 def _touch_file(path: str, content: str = "") -> str:
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -331,13 +342,22 @@ class RamGateTest(DeadPidMixin, unittest.TestCase):
         self.assertIn("Reclaim", str(cm.exception))  # the printed reclaim hint
         launched.assert_not_called()
 
-    def test_threshold_is_measured_not_guessed(self):
-        # measured warm+busy footprint 22.9 GiB (step 8: model+KV 5.0 GiB at
-        # startup + the 18.4 GiB 2048-px mtmd compute buffer touched by the
-        # first image).  Threshold = footprint + margin; it must exceed the
-        # measured need and stay far below the 60 GiB of this box.
-        self.assertGreater(sh.MIN_FREE_GIB_DEFAULT, 22.9)
-        self.assertLess(sh.MIN_FREE_GIB_DEFAULT, 30.0)
+    def test_min_free_covers_warm_plus_busy_measured_footprint_11_23_GiB_at_the_2048_view(self):
+        # THE POINT OF THIS TEST: the floor is derived from a real measurement,
+        # so it is re-derived here from the raw VmHWM of that run, in kB.
+        # `./modchip svg run` of a corpus raster on the pinned engine
+        # (llama.cpp 017c3a785 / b12981 + unlimited-svg-mtmd-v2.patch, whose
+        # f16 rel-pos mask shrank the 2048-px mtmd compute buffer from
+        # 18868 MiB to 6436 MiB): 5.20 GiB resident after the mlocked load,
+        # VmRSS == VmHWM == 11,779,188 kB once the first image request touched
+        # the graph.  Threshold = footprint + margin: it must EXCEED the
+        # measured need, and it must not drift far above it either (an
+        # over-sized floor hides a regrown graph).
+        measured_gib = MEASURED_WARM_BUSY_KB / 1024.0 / 1024.0
+        self.assertAlmostEqual(measured_gib, 11.2335, places=4)
+        self.assertGreater(sh.MIN_FREE_GIB_DEFAULT, measured_gib)
+        self.assertLessEqual(sh.MIN_FREE_GIB_DEFAULT, measured_gib * 1.20)
+        self.assertLess(sh.MIN_FREE_GIB_DEFAULT, 30.0)   # far below this 60 GiB box
 
 
 # ================================================================ step 12 ====
@@ -481,7 +501,7 @@ class McpProtocolTest(unittest.TestCase):
         self.assertFalse(out["isError"])
 
     def test_tools_call_failure_is_is_error_not_a_crash(self):
-        err = sh.HelperError("RAM gate: need 26.0 GiB free", sh.EXIT_REFUSE)
+        err = sh.HelperError("RAM gate: need 13.0 GiB free", sh.EXIT_REFUSE)
         with mock.patch.object(mcp, "_helper",
                                return_value=_FakeHelper(exc=err)):
             out = mcp.call_tool("raster_to_svg", {"image_path": "/tmp/a.png"})
@@ -650,7 +670,7 @@ class SvgTraceMessageTest(unittest.TestCase):
                 self.assertLessEqual(len(msg.encode("utf-8")), 1800)
 
     def test_refusal_envelope_names_the_reason(self):
-        env = {"ok": False, "path": "", "error": "RAM gate: need 26.0 GiB free",
+        env = {"ok": False, "path": "", "error": "RAM gate: need 13.0 GiB free",
                "warnings": ["RAM gate: need 26.0 GiB free"]}
         msg = chatmod.svg_trace_message(json.dumps(env))
         self.assertIn("RAM gate", msg)
@@ -1000,8 +1020,8 @@ class PreparedNameTest(unittest.TestCase):
 
 class RequestRamGateTest(unittest.TestCase):
     """MAJOR 5: the RAM floor is re-checked before the FIRST POST, because the
-    2048-px mtmd compute buffer (18868 MiB measured) is touched there, not at
-    `svg start`."""
+    2048-px mtmd compute buffer (6436 MiB measured on the pinned engine) is
+    touched there, not at `svg start`."""
 
     def _meminfo(self, memavail_kb: int):
         content = ("MemTotal:       63334656 kB\n"
@@ -1015,10 +1035,15 @@ class RequestRamGateTest(unittest.TestCase):
         return fake_open
 
     def test_constant_names_the_measured_graph(self):
-        # 18868 MiB at the 2048 view (step-4 notes item 4) = 18.43 GiB
-        self.assertAlmostEqual(18868 / 1024.0, 18.4258, places=3)
-        self.assertGreaterEqual(sh.REQUEST_GRAPH_GIB_DEFAULT, 18868 / 1024.0)
-        self.assertLess(sh.REQUEST_GRAPH_GIB_DEFAULT, 20.0)
+        # 6436.22 MiB is the `mtmd_context: CPU compute buffer size` line the
+        # patched engine prints at the 2048 view (017c3a785/b12981 +
+        # unlimited-svg-mtmd-v2.patch) = 6.285 GiB
+        self.assertAlmostEqual(6436.22 / 1024.0, 6.2854, places=3)
+        self.assertGreaterEqual(sh.REQUEST_GRAPH_GIB_DEFAULT, 6436.22 / 1024.0)
+        # ...but only just above it: a floor grown past 1.2x the measured
+        # graph would refuse warm servers and hide a regrown graph.
+        self.assertLessEqual(sh.REQUEST_GRAPH_GIB_DEFAULT, 6436.22 / 1024.0 * 1.2)
+        self.assertLess(sh.REQUEST_GRAPH_GIB_DEFAULT, 8.0)
         self.assertEqual(sh.min_request_free_gib(), sh.REQUEST_GRAPH_GIB_DEFAULT)
         with mock.patch.dict(os.environ, {"MODCHIP_SVG_MIN_FREE_GIB_REQUEST": "7"}):
             self.assertEqual(sh.min_request_free_gib(), 7.0)
@@ -1052,26 +1077,27 @@ class RequestRamGateTest(unittest.TestCase):
 
     def test_request_time_refusal_below_the_graph_size(self):
         with tempfile.TemporaryDirectory() as ws:
-            err, post = self._run(ws, mem_gib=12.0, rss=4.9)
-            self.assertIsNotNone(err, "a 12 GiB-free box must refuse the request")
+            err, post = self._run(ws, mem_gib=5.0, rss=4.9)
+            self.assertIsNotNone(err, "a 5 GiB-free box must refuse the request")
             self.assertEqual(err.exit_code, 75)
             self.assertIn("RAM gate", str(err))
-            self.assertIn("18868", str(err))      # what would be allocated
+            self.assertIn("6436", str(err))      # what would be allocated
             self.assertIn("Reclaim", str(err))    # the reclaim hint
             post.assert_not_called()              # refused BEFORE the first POST
             self.assertFalse(sh.lock_held(), "the single-flight lock was leaked")
 
     def test_request_time_pass_above_the_floor(self):
         with tempfile.TemporaryDirectory() as ws:
-            err, post = self._run(ws, mem_gib=30.0, rss=4.9)
+            err, post = self._run(ws, mem_gib=8.0, rss=4.9)
             self.assertIsNone(err)
             post.assert_called_once()
 
     def test_graph_already_resident_does_not_refuse(self):
         # warm server: MemAvailable is low BECAUSE the graph is already up;
-        # refusing here would be a lie, so RSS decides.
+        # refusing here would be a lie, so RSS decides.  rss = the measured
+        # warm VmHWM (11.23 GiB), mem = what is left on the box afterwards.
         with tempfile.TemporaryDirectory() as ws:
-            err, post = self._run(ws, mem_gib=12.0, rss=22.9)
+            err, post = self._run(ws, mem_gib=5.0, rss=MEASURED_WARM_BUSY_KB / 1024.0 / 1024.0)
             self.assertIsNone(err)
             post.assert_called_once()
 
@@ -1083,21 +1109,23 @@ class RequestRamGateTest(unittest.TestCase):
             post.assert_called_once()
 
     def test_residency_test_uses_the_graph_size_not_the_floor(self):
-        # warm server (RSS 22.5 GiB) + an operator who RAISES the floor: the
+        # warm server (RSS = the measured 11.23 GiB) + an operator who RAISES
+        # the floor: the
         # graph is provably already mapped, so the request must go through.
         # (Comparing RSS against the overridable floor would refuse here —
         # exactly the false alarm this test guards.)
         with tempfile.TemporaryDirectory() as ws:
-            err, post = self._run(ws, mem_gib=28.0, rss=22.5,
+            err, post = self._run(ws, mem_gib=8.0, rss=MEASURED_WARM_BUSY_KB / 1024.0 / 1024.0,
                                   env={"MODCHIP_SVG_MIN_FREE_GIB_REQUEST": "60"})
             self.assertIsNone(err)
             post.assert_called_once()
 
     def test_cold_server_still_refuses_against_a_raised_floor(self):
-        # cold server (RSS 4.9 GiB = model + KV only, step 8): the buffer is
+        # cold server (RSS 5.20 GiB = model + KV only, measured right after the
+        # mlocked load): the buffer is
         # still unallocated, so the raised floor applies.
         with tempfile.TemporaryDirectory() as ws:
-            err, post = self._run(ws, mem_gib=28.0, rss=4.9,
+            err, post = self._run(ws, mem_gib=8.0, rss=5.2,
                                   env={"MODCHIP_SVG_MIN_FREE_GIB_REQUEST": "60"})
             self.assertIsNotNone(err)
             self.assertEqual(err.exit_code, 75)

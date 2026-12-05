@@ -26,8 +26,8 @@ sitting alongside upstream's `--preset unlimited-svg` **chat** tier (menu entry
 
 | Component | File | Role |
 | :--- | :--- | :--- |
-| Engine builder | [`scripts/build_svg_engine.sh`](../scripts/build_svg_engine.sh) | builds `llama-server-baseline` (pristine `46eb1742d`/b12604) and `llama-server-modchip-svg` (+ modchip patch + the 2-hunk mtmd patch) under `${WORKSPACE_DIR}/bin` |
-| Upstream patch | [`patches/upstream/unlimited-svg-mtmd-v1.patch`](../patches/upstream/unlimited-svg-mtmd-v1.patch) | 2 hunks that make b12604 honour a 2048 px view and skip the tile branch (§3) |
+| Engine builder | [`scripts/build_svg_engine.sh`](../scripts/build_svg_engine.sh) | builds `llama-server-baseline` (pristine `017c3a785`/b12981) and `llama-server-modchip-svg` (+ `llama-modchip-v3.3` + the 3-hunk mtmd patch) under `${WORKSPACE_DIR}/bin`; `--print-pins` reports the pin it will build |
+| Upstream patch | [`patches/upstream/unlimited-svg-mtmd-v2.patch`](../patches/upstream/unlimited-svg-mtmd-v2.patch) | 3 hunks that make the engine honour a 2048 px view, skip the tile branch, and build the vision attention mask in f16 (§3). The superseded 2-hunk `v1` lives in [`patches/archive/`](../patches/archive/) |
 | Converter | [`scripts/convert_unlimited_svg.py`](../scripts/convert_unlimited_svg.py) | HF→GGUF: `deepseek2-ocr` text GGUF + 2048-baked mmproj (§4) |
 | Build pipeline | [`scripts/build_unlimited_svg_gguf.sh`](../scripts/build_unlimited_svg_gguf.sh) | download → convert → quantise → reproducibility check; **single writer** of the pins manifest |
 | Pins | [`scripts/svg_helper_manifest.json`](../scripts/svg_helper_manifest.json) | `local` / `ref` / `oracle` channels: rev + bytes + sha256 |
@@ -55,16 +55,18 @@ helper never goes through that profiler — `./modchip svg run` talks to
 
 ## 2. The `image_size` override, precisely (F11–F15)
 
-At the pinned sha `46eb1742d`, the mtmd loader case
-`case PROJECTOR_TYPE_DEEPSEEKOCR:` (`tools/mtmd/mtmd-model.cpp:1207`, **shared**
+At the pinned sha `017c3a785` (b12981; the finding was made at `46eb1742d` and
+re-verified at the new pin — same case, the body just moved 14 lines down), the
+mtmd loader case
+`case PROJECTOR_TYPE_DEEPSEEKOCR:` (`tools/mtmd/mtmd-model.cpp:1221`, **shared**
 with `PROJECTOR_TYPE_DEEPSEEKOCR2`) hard-assigns the deepseek-ocr defaults —
 `patch_size=16; image_size=1024; warmup_image_size=1024; image_pad_color={127,127,127};
 preproc_min_tiles=2; preproc_max_tiles=9; preproc_tile_size=640` — and then reads
 back **only two** of them from GGUF metadata:
 
 ```c
-get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);   // mtmd-model.cpp:1234
-get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);   // mtmd-model.cpp:1235
+get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);   // mtmd-model.cpp:1249
+get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);   // mtmd-model.cpp:1250
 GGML_ASSERT(min >= 0 && min <= max && max <= 256);                  // → min=0,max=0 is legal
 ```
 
@@ -73,7 +75,7 @@ GGML_ASSERT(min >= 0 && min <= max && max <= 256);                  // → min=0
 case** — the two generic key reads that are performed cover only the tile
 counts, so `image_size=1024` is assigned and stays assigned regardless of the
 GGUF. Consequently **no GGUF can express the vendor's 2048 px view** on an
-unpatched b12604: write whatever keys you like, the overview is 1024 px and the
+unpatched engine: write whatever keys you like, the overview is 1024 px and the
 image is tiled `2..9 × 640 px`. That is exactly
 the degraded path `markldn/Unlimited-SVG-GGUF` ships (F17/F18: it writes no
 `preproc_*` keys and its position tables are 1024-sized).
@@ -87,7 +89,9 @@ inside it, `get_target_ratios()` (`:1408-1432`) returns an **empty** vector when
 its default `{1,1}`, and the code resizes the input to `tile_size × 1 = 640×640`
 and **appends that as an extra tile**. `max_tiles=0` alone therefore silently
 injects a phantom 640 px tile (~110 extra LLM tokens) instead of meaning
-"overview only". Two independent fixes are required — hence exactly two hunks (§3).
+"overview only". Two independent fixes are required, and a third one the plan
+did not foresee (the f16 mask, §3) is what actually made the 2048 view
+affordable — hence three hunks (§3).
 
 **Corrected in flight — `IMAGE_TOKENS` is 1057, not 1024.** F7's "1024 vision
 tokens" counts *patches only*. The LLM stream for one 2048 px view is
@@ -123,11 +127,14 @@ two GGUF files.
 
 ---
 
-## 3. The 2-hunk patch
+## 3. The 3-hunk patch
 
-[`patches/upstream/unlimited-svg-mtmd-v1.patch`](../patches/upstream/unlimited-svg-mtmd-v1.patch)
-— two hunks, upstream paths only, **no new GGUF key names** (it only *reads* keys
-b12604 already defines), nothing under `src/` or `ggml/`, `grep -c '^+++' == 2`.
+[`patches/upstream/unlimited-svg-mtmd-v2.patch`](../patches/upstream/unlimited-svg-mtmd-v2.patch)
+— three hunks, upstream paths only, **no new GGUF key names** (it only *reads* keys
+the engine already defines), nothing under `src/` or `ggml/`,
+`grep -c '^+++' == 3` / `grep -c '^@@' == 3`. It applies clean to a pristine
+`017c3a785` tree, to `llama-modchip-v3.3` applied on top of it, and (as
+`v1` did) to the previous pin `46eb1742d`.
 
 **Hunk 1 — stop the phantom tile** (`tools/mtmd/mtmd-image.cpp`, the F14 guard):
 
@@ -164,10 +171,25 @@ matches the real view. A third hunk the plan once considered (aliasing the
 `unlimitedsvg` projector name used by the `oracle` channel) was **dropped**: our
 converter writes `deepseekocr`, and the oracle artefact is never executed (F20).
 
-The patch lives in its own file, not in `patches/llama-modchip-v3.2.patch`, so the
+**Hunk 3 — build the rel-pos mask in f16** (`tools/mtmd/models/deepseekocr.cpp`,
+added after the pin move; this one is a *RAM* fix, not a correctness fix): the
+SAM relative-position mask is `ggml_repeat`'d up to `[W*H, W*H, n_heads, B]`
+**before** it is consumed, i.e. `16384*16384*16*4` B = **16 GiB of f32** at the
+2048 view — that one tensor *was* the entire vision compute buffer. Flash-attn
+consumes the mask as f16 (`mtmd-graph.cpp` `build_inp_attn_mask`), so the two
+rel-pos matmul outputs are cast to f16 *before* the repeat, and the f32 tensor is
+never materialised: `mtmd_context: CPU compute buffer size` goes
+**18868.22 MiB → 6436.22 MiB**. The cast is guarded on
+`flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED`, so the non-FA path keeps its f32
+mask. Our argv always has FA enabled: `--flash-attn auto` resolves to *enabled* on
+the CPU backend (`mtmd-subcontext.cpp:179-189` tries ENABLED and keeps it), and
+`--cache-type-v q8_0` *requires* flash-attn (`--flash-attn off` refuses to start —
+verified on the b12981 binary: `failed to create context with model`).
+
+The patch lives in its own file, not in `patches/llama-modchip-v3.3.patch`, so the
 release manifest's `patch_sha256` and the 12 artefact hashes stay byte-honest
 (plan decision 11). [`scripts/build_svg_engine.sh`](../scripts/build_svg_engine.sh)
-applies the modchip patch and then this one onto a pristine `46eb1742d` tree, in
+applies the modchip patch and then this one onto a pristine `017c3a785` tree, in
 two separate build directories, and **never writes `llama-server-nemotron`** — the
 baseline binary the bake-off hashes stays independent of the patched build.
 
@@ -245,34 +267,48 @@ killed and refused (exit 75). `ensure_svg_server()` checks port `8790` identity
 state machine; `modchip stop` cannot kill the helper (its `pkill` is anchored to
 `llama-server-nemotron( |$)`), and `cmd_svg stop` refuses while the lock is held.
 
-### RAM gate — 26 GiB, measured, not guessed
+### RAM gate — 13 GiB, measured, not guessed
 
-The plan's placeholder was 8 GiB; the step-8 measurement set it to
-**`MIN_FREE_GIB_DEFAULT = 26.0`** (`MODCHIP_SVG_MIN_FREE_GIB` overrides). The
-number is the real warm+busy footprint, **22.9 GiB**, plus ~3.1 GiB slack:
+The plan's placeholder was 8 GiB; a measurement on the pinned engine
+(`017c3a785`/b12981 + `unlimited-svg-mtmd-v2.patch`, portable build flags) sets
+the floor at **`MIN_FREE_GIB_DEFAULT = 13.0`** (`MODCHIP_SVG_MIN_FREE_GIB`
+overrides). Method: one real `./modchip svg run` of a corpus raster, `/proc/<server>/status`
+sampled at 0.25 s. The number is the real warm+busy footprint, **VmHWM =
+11,779,188 kB = 11.23 GiB**, plus ~1.8 GiB slack (≈15 %, the same slack the
+f32-mask figure carried). *Units:* 11,779,188 kB is 11.23 **GiB** (and 12.06 GB
+decimal); session notes that quote "11.79 GiB" for this same VmHWM divided the kB
+figure by 1e6. The floors below are in true GiB, because `mem_available_gib()`
+compares them against `/proc/meminfo`, which is kB-based:
 
 | Phase | Cost | Note |
 | :--- | :--- | :--- |
-| Model + KV resident (`-lm mlock`) | ~5.0 GiB | 3.0 GiB Q8_0 model + ~1 GiB KV @ 32 K `q8_0` |
-| First image request → mtmd compute buffer | **+18.4 GiB** | the 2048 px CPU graph is **18868 MiB** (vs 1213 MiB at the 1024 view — the direct RAM cost of the vendor-faithful resolution) |
-| Generation slack | ~3.1 GiB | thread stacks, 30 K-token buffers, page-cache churn |
+| Model + KV resident (`-lm mlock`) | ~5.2 GiB | VmRSS right after the load: 3.0 GiB Q8_0 model + ~1 GiB KV @ 32 K `q8_0` + engine |
+| First image request → mtmd compute buffer | **+6.3 GiB** | the 2048 px CPU graph is **6436.22 MiB** with hunk 3 (`mtmd_context: CPU compute buffer size`); 1213.02 MiB at the unpatched 1024 view, and **18868.22 MiB** for the same 2048 view when the rel-pos mask was still f32 |
+| Measured peak (VmRSS == VmHWM) | **11.23 GiB** | 11,779,188 kB, reached on the first image and held to the end of the trace |
+| Generation slack | ~1.8 GiB | thread stacks, 30 K-token buffers, page-cache churn |
 
 Below the floor the helper **refuses** (exit 75) with the reclaim command printed,
 instead of OOM-killing a mid-trace request. The gate is checked **twice**, because
-the two phases that allocate are separate: once before launch (26.0 GiB, above)
-and once again **before the first POST** (`REQUEST_GRAPH_GIB_DEFAULT = 18.5`,
-`MODCHIP_SVG_MIN_FREE_GIB_REQUEST`) — the +18.4 GiB graph arrives at *request*
+the two phases that allocate are separate: once before launch (13.0 GiB, above)
+and once again **before the first POST** (`REQUEST_GRAPH_GIB_DEFAULT = 7.0`,
+`MODCHIP_SVG_MIN_FREE_GIB_REQUEST`) — the +6.3 GiB graph arrives at *request*
 time, so `svg start` → `modchip start` (a chat model, tens of GiB) → `svg run`
 is exactly the plan's "OOM kill of the helper while a chat model is resident"
 row. The request gate is skipped once the running server's RSS already proves the
-graph is allocated (it cannot be allocated twice), and is measured the same way:
-fresh server RSS 4.79 GiB → 23.4 GiB on the first image. Two honest caveats:
+graph is allocated (it cannot be allocated twice) — which is why 7.0 is a useful
+residency test too: 5.20 GiB cold vs 11.23 GiB warm straddle it cleanly. Two honest caveats:
 (a) the plan asked for the measurement *with the ~45–48 GiB chat server resident*,
 which this box cannot do (no chat model installed) — the threshold is helper-only,
 and chat co-residency only changes whether the gate *passes*, never the helper's
 own need; (b) `ulimit -l` is 8 MiB on this host, so the kernel refuses the actual
 mlock (logged, non-fatal) — `-lm mlock` still selects the non-mmap load mode the
 gate's arithmetic assumes.
+
+The previous floors (**26.0** / **18.5**) were not conservative padding: they were
+the honest f32-mask numbers, measured the same way at the previous pin. Halving
+the graph halved the floor; `scripts/test_svg_helper.py` re-derives both floors
+from the raw measured bytes so a future re-measurement has to move the constant
+*and* the test together.
 
 ### Cores
 
@@ -545,15 +581,16 @@ plan decision 16 explicitly kept the ports out of this pass:
 
 - **Engine**: [`scripts/build_svg_engine.sh`](../scripts/build_svg_engine.sh) uses
   the same `-march=skylake-avx512` flag block as
-  [`scripts/build_zen5_llama.sh`](../scripts/build_zen5_llama.sh). The 2-hunk patch
-  is pure upstream C++ in `tools/mtmd/` and should apply anywhere b12604 builds —
+  [`scripts/build_zen5_llama.sh`](../scripts/build_zen5_llama.sh). The 3-hunk patch
+  is pure upstream C++ in `tools/mtmd/` and should apply anywhere the pinned
+  engine builds —
   but the F12/F14 fix needs **per-platform empirical confirmation** (the same
   `-lv 4` log check), which only exists here. The `windows/`, `apple-silicon/`,
   and `fedora/` trees of this repo are untouched by this helper.
 - **Runtime**: `svg_helper.py` assumes `/proc/meminfo` (RAM gate), `flock`, and
   `taskset`/`_cpu_topology.py` core pinning — Linux idioms. A port needs
   platform twins (`sysctl hw.memsize`, `posix` locks, macOS/Windows affinity),
-  and the RAM-gate number (26 GiB, §5) was measured with **this** box's 18.4 GiB
+  and the RAM-gate number (13 GiB, §5) was measured with **this** box's 6.3 GiB
   CPU mtmd graph — a Metal/CUDA offload changes it completely.
 - **Weights**: the converter and the mmproj are platform-neutral (pure CPU torch
   + numpy); the `${MODCHIP_SVG_DIST}` artefacts ship as-is.
@@ -579,7 +616,7 @@ plan is a documented deferral**; the concrete pending edits are:
    measured `iou_ink` margin satisfies the first clause (`paper_promotion: true`
    in the gate JSON), so the promotion is **owed** — the owner still decides at
    release time (LaTeX → PDF → `arxiv-submission.tar.gz` rebuild chain).
-4. **Fold the hunks** into the unified `patches/llama-modchip-v3.2.patch` (Gate 1:
+4. **Fold the hunks** into the unified `patches/llama-modchip-v3.3.patch` (Gate 1:
    regenerate cleanly, re-hash, update `release_manifest.json:patch_sha256`,
    README, RELEASE_NOTES, `cmd_checksums`) — until then the helper patch lives in
    `patches/upstream/` precisely so the *current* manifest stays byte-honest.

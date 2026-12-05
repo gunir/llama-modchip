@@ -80,8 +80,9 @@
 #   verbosity (common/log.cpp:548-556). svg_server_status() greps for it.
 #
 # Deviations from the plan's literal flag list (each forced by the real binary
-# at the pinned sha 46eb1742d / b12604; `--help` output is the evidence):
-#   --mlock        does not exist at b12604; the equivalent is -lm mlock
+# at the pinned sha 017c3a785 / b12981 (found at b12604 and re-checked here;
+# `--help` output is the evidence):
+#   --mlock        does not exist; the equivalent is -lm mlock
 #                  (common/arg.cpp:2669-2686 — LLAMA_LOAD_MODE_MLOCK).
 #   --n-prompts    does not exist; --parallel 1 is the slot-count flag (-np).
 #   --batch-id     does not exist in common/arg.cpp nor in --help; dropped.
@@ -184,11 +185,20 @@ ARGV+=(
     --threads "$THREADS"
     --threads-batch "$THREADS"
     --ubatch-size 512
-    # N10 again (SVG_SPEC_TYPE pattern): default "auto" is the literal
-    # flag this script has always passed.  See the header: on CPU auto already
-    # resolves to enabled, and "off" is refused under -ctv q8_0.
-    # value this script has always passed (mtmd maps AUTO to the non-FA
-    # branch, i.e. the f32 decomposed-mask path).
+    # N10 again (SVG_SPEC_TYPE pattern): default "auto" is the literal flag
+    # this script has always passed.  MEASURED on the pinned engine
+    # (017c3a785/b12981), two facts nobody should "optimise" away:
+    #   1. on the CPU backend "auto" already RESOLVES TO ENABLED
+    #      (tools/mtmd/mtmd-subcontext.cpp:179-189 tries ENABLED in warmup()
+    #      and keeps it when the backend has the op), so auto and on draw the
+    #      same graph -- the f16-mask saving does not come from this flag;
+    #   2. --cache-type-v q8_0 (three lines down) MAKES flash-attn mandatory:
+    #      llama_init_from_model logs "enabling flash_attn since it is required
+    #      for quantized V cache", and passing --flash-attn off with -ctv q8_0
+    #      REFUSES to start (verified: "failed to create context with model",
+    #      exit 1).  "off" is therefore not a legal value for us, and the f32
+    #      decomposed-mask path the earlier comment claimed for AUTO does not
+    #      exist in this argv.
     --flash-attn "${SVG_FLASH_ATTN:-auto}"
     --cache-type-k q8_0
     --cache-type-v q8_0

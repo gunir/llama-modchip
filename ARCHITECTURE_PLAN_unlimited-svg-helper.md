@@ -419,18 +419,18 @@ so the template the manifest pins is the one that ships.
 | 1 | `IMAGE_TOKENS = 1024` (§6.4, N8) | **1057** LLM positions = `32*(32+1)+1` (1024 patches + 32 `image_newline` + 1 `view_seperator`); a phantom 640 tile adds ~110 more. Clamp recomputed: `32768-1057-64 = 31647 > 30000`, so the vendor recipe still fits one window. |
 | 2 | §6.5's single `image_size…tiles` regex | The two facts are on **different** lines, the tiles line is **absent** when `max_tiles==0`, and mtmd's whole `LOG_INF` hparams block is filtered unless the server runs **`-lv 4`**. Shipped check: `image_size:\s+(\d+)` + tiles-by-absence, windowed to the current load (an unbounded scan let one historical 1024/9 start brick every later correct start). |
 | 3 | N10 argv `--mlock`, `--n-prompts`, `--batch-id` | None of these exist at b12604: it is **`-lm mlock`** (`common/arg.cpp:2666`), and `--n-prompts`/`--batch-id` are absent from the parser entirely. `ulimit -l` is 8 MiB here, so the kernel refuses the actual mlock (logged); the non-mmap load mode the gate's arithmetic assumes is still selected. |
-| 4 | `MIN_FREE_GIB_DEFAULT` ≈ 8.0 | Warm+busy **22.9 GiB** → gate **26.0**, because the 2048 mtmd CPU graph is **18868 MiB** (vs 1213 MiB at 1024 — the direct RAM price of the vendor-faithful view). The graph lands at *request* time, so a second gate (18.5 GiB) runs before the first POST. |
+| 4 | `MIN_FREE_GIB_DEFAULT` ≈ 8.0 | Warm+busy **22.9 GiB** → gate **26.0**, because the 2048 mtmd CPU graph is **18868 MiB** (vs 1213 MiB at 1024 — the direct RAM price of the vendor-faithful view). The graph lands at *request* time, so a second gate (18.5 GiB) runs before the first POST. **Superseded by the f16-mask correction below: the graph is 6436 MiB and the gates are 13.0 / 7.0 on the `017c3a785` pin.** |
 | 5 | V_A = sft, V_A2 = passthrough (§6.2) | Inverted: `modeling_unlimitedsvg.py:741` calls `format_messages(..., sft_format='plain')`, so `passthrough` **is** the vendor prompt (with a prepended BOS id 0 at `:882`). The plan's names were kept; the contents were corrected in the harness and in `decision.rule`. |
 | 6 | ~90–110 t/s | **~55 t/s** decode at 4 pinned threads (48.8–60.6 per image); prompt evaluation on the 2048 view is ~24 s. A 30 K-token loop is a ~20-minute stall, hence the bench's per-image deadline and `TIMEOUT_S_DEFAULT=900`. |
 | 7 | `general.source_repo`/`source_rev`, `tokenizer.ggml.added_tokens`/`byte_scores`, `*.add_token_sep` | Not GGUF keys at this sha. Real spellings used: `general.source.huggingface.repository`, `general.version`, `general.url`, `general.source.url`, `tokenizer.ggml.add_sep_token`, `tokenizer.ggml.padding_token_id`. `deepseek2-ocr.rope.dimension_count = 0` and `clip.vision.feed_forward_length = 64` (heads×4 convention) match the one working third-party GGUF. |
 | 8 | `aspect_err_ink` is "the primary discriminator" | True only after two `content_bbox` bugs were fixed: the vendor opens every document with a **full-canvas white path** (so the content box was the canvas, and all three arms scored identical values to 15 digits), and arcs were boxed by **endpoints only** (the donut's two 180° arcs share an x, so a circle measured 20 px wide and V_A nearly lost the gate to a parser bug). |
 | 9 | §8's row "inert `repeat_penalty`/`dry_multiplier` in `SAMPLING`" | The shipped request body carries exactly `{top_k, top_p, min_p}`; the inert fields were never added. The server-side chain is asserted from the log, as the plan wanted. |
 | 10 | N3's `compare_pos_tables(tol=2**-11)` | The Xylolabs oracle stores **those two tables as f32**, so bit-exactness was the honest criterion. Result: **0.0 error** against an independent 2048 implementation, while bicubic-without-antialias and bilinear are ~1e-3 off — the vendor's `F.interpolate(mode='bicubic', antialias=True, align_corners=False)` is reproduced, not approximated. |
-| 11 | step 8 "measure with the chat server resident" | Impossible here (no chat model on this box). 26.0 is helper-only; said so in the code comment and in the doc. |
+| 11 | step 8 "measure with the chat server resident" | Impossible here (no chat model on this box). The floor is helper-only; said so in the code comment and in the doc. |
 
 **Additions the plan did not ask for** (both from the pre-merge review, both guards
 the plan's §8 table implicitly needed): a second `flock` (`run/svg_server.start.lock`)
-around ABSENT→launch, because two starts used to leave an orphaned ~23 GiB server
+around ABSENT→launch, because two starts used to leave an orphaned ~11 GiB server
 whose pid file had been overwritten by the loser's dead pid; and a request-time RAM
 gate (row 4). The prepared 2048 raster is now keyed on `(abspath, size, mtime)` and
 written inside the request lock — with the old basename-only name, two agents
@@ -439,8 +439,31 @@ tracing different `logo.png` files could be served each other's image.
 **Deferred (M9, unchanged from §11):** `bug_report.yml` preset placeholder, paper
 §3.16 promotion (the §6.3 trigger *is* met now — margin 0.181 ≥ 0.05,
 `paper_promotion: true` in the gate JSON), README/FAQ rows required by
-`docs/RELEASE_PROCEDURE.md:45-58` at the next real release, folding the two hunks
-into `patches/llama-modchip-v3.2.patch`, and the `Synchopate` publishing decision.
-`release_manifest.json` and `patches/llama-modchip-v3.2.patch` are untouched
+`docs/RELEASE_PROCEDURE.md:45-58` at the next real release, folding the three hunks
+into `patches/llama-modchip-v3.3.patch`, and the `Synchopate` publishing decision.
+`release_manifest.json` and `patches/llama-modchip-v3.3.patch` are untouched
 anywhere in the range, and `python3 scripts/preflight_release_check.py --strict
 --run-cpp-tests` passes on the clean tree.
+
+**Correction, measured after the v3.3.0 merge (engine pin now `017c3a785` /
+b12981):** row 4's numbers were real but they were the **f32-mask** reality, and
+the pin move found out why the 2048 view cost 18.4 GiB. The SAM rel-pos mask in
+`tools/mtmd/models/deepseekocr.cpp` is `ggml_repeat`'d to
+`[W*H, W*H, n_heads, B]` *before* it is consumed — at 2048 px that is
+`16384*16384*16*4` B = **16 GiB of f32**, one tensor that was effectively the
+whole vision compute buffer. Flash-attn consumes the mask as f16, and our argv has
+FA enabled whether we ask or not (`--flash-attn auto` resolves to *enabled* on
+the CPU backend, `mtmd-subcontext.cpp:179-189`, and `--cache-type-v q8_0` makes it
+mandatory: `--flash-attn off` refuses to start on the b12981 binary), so the third
+hunk of `patches/upstream/unlimited-svg-mtmd-v2.patch` casts the two rel-pos
+matmul outputs to f16 *before* the repeat. Measured on this host, same method as
+row 4 (one real `./modchip svg run` of a corpus raster, `/proc/<pid>/status` at
+0.25 s): `mtmd_context: CPU compute buffer size` **18868.22 → 6436.22 MiB**
+(1213.02 MiB is what the unpatched 1024 view prints), and the process peak
+**VmRSS == VmHWM == 11,779,188 kB = 11.23 GiB** (5.20 GiB after the mlocked load).
+The gates moved with the measurement: `MIN_FREE_GIB_DEFAULT` **26.0 → 13.0**
+(11.23 + ~15 % slack) and `REQUEST_GRAPH_GIB_DEFAULT` **18.5 → 7.0** (6.29 GiB
+rounded up, which also keeps it a usable "graph already resident" test between
+5.20 and 11.23 GiB). Nothing about the old figures was padding — halve the graph,
+half the floor; `v1` is archived at `patches/archive/` and the tests now re-derive
+both floors from the raw measured kB.

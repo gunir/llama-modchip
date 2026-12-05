@@ -12,8 +12,8 @@ corpus scratch on the dist volume).
 WHAT IS BEING SETTLED
 ---------------------
 The vendor recipe is a 2048 px SINGLE view (`preproc_image_size=2048`,
-`min_tiles=0`, `max_tiles=0`), which needs the 2-hunk engine patch (N1) to be
-honoured at all: llama.cpp b12604 hard-assigns `image_size=1024` inside the
+`min_tiles=0`, `max_tiles=0`), which needs the 3-hunk engine patch (N1) to be
+honoured at all: llama.cpp hard-assigns (verified at b12604 and again at the pinned b12981) `image_size=1024` inside the
 deepseekocr case and the tile branch fires on image size alone (F12/F14).  The
 gate measures whether our own conversion + patch actually beats the honest
 "just download a GGUF" baseline, and refuses to ship if it does not.
@@ -34,7 +34,7 @@ content is corrected:
   V_A2  our Q8_0 built with `--template sft` + our 2048 mmproj + PATCHED binary
         -> the plan's hypothesis arm (settles decision 14 by measurement)
   V_B   markldn Q8_0 + markldn mmproj (1024 tables, no preproc_* keys) +
-        `llama-server-baseline` (pristine b12604) -> 1024 overview + up to 9
+        `llama-server-baseline` (pristine b12981) -> 1024 overview + up to 9
         tiles: the degraded reference path
   V_C   our Q8_0 + markldn mmproj + baseline binary -> CONDITIONAL arm, run
         only when the tier-1 verdict would otherwise be FALLBACK_REF or
@@ -400,7 +400,7 @@ VARIANTS: Dict[str, Dict[str, Any]] = {
         "model_channel": "ref",
         "mmproj_channel": "ref",
         "purpose": "markldn Q8_0 + markldn mmproj (1024 tables, no preproc_* "
-                   "keys) + pristine b12604: 1024 overview + up to 9 tiles",
+                   "keys) + pristine b12981: 1024 overview + up to 9 tiles",
     },
     "V_C": {
         "binary": "bin_baseline",
@@ -1836,7 +1836,7 @@ class Gate:
         conv = self.manifest.get("converter") or {}
         if conv:
             prov["converter"] = {k: conv.get(k) for k in
-                                 ("script", "engine_patch", "b12604", "repo_rev")
+                                 ("script", "engine_patch", "engine_commit", "repo_rev")
                                  if conv.get(k)}
             prov["checkpoint_rev"] = (self.manifest.get("source") or {}).get("rev")
         model_path = "Unlimited-SVG-Q8_0.gguf"

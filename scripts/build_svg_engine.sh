@@ -7,10 +7,10 @@
 # installed (F21) and where the repo volume is far too small to hold a build
 # tree (F2b: 5.7 G free).  Nothing here is optional guessing:
 #
-#   ${WORKSPACE_DIR}/bin/llama-server-baseline       pristine 46eb1742d
+#   ${WORKSPACE_DIR}/bin/llama-server-baseline       pristine 017c3a785
 #                                                    (bake-off arms V_B / V_C only)
-#   ${WORKSPACE_DIR}/bin/llama-server-modchip-svg    pristine + llama-modchip-v3.2
-#                                                    + patches/upstream/unlimited-svg-mtmd-v1.patch
+#   ${WORKSPACE_DIR}/bin/llama-server-modchip-svg    pristine + llama-modchip-v3.3
+#                                                    + patches/upstream/unlimited-svg-mtmd-v2.patch
 #   ${WORKSPACE_DIR}/bin/llama-quantize-modchip-svg  from the PATCHED build only
 #
 # bin/llama-server-nemotron (the chat engine, §2 boundary rule 5) is NEVER
@@ -27,6 +27,10 @@
 #   --no-patch    build the PRISTINE tree only -> bin/llama-server-baseline
 #                 (a run without --no-patch builds the patched tree)
 #   --out <dir>   install directory (default: ${WORKSPACE_DIR}/bin)
+#   --print-pins  print the pinned engine provenance as one JSON object on
+#                 stdout (base commit, build number, both patches) and exit 0.
+#                 Nothing is built, nothing is checked; this is what the docs
+#                 and the bake-off report quote instead of transcribing by hand.
 #
 # Environment — every path comes from the environment, none is hard-coded here:
 #   MODCHIP_BUILD_DIR   build root            default ${NVME:-$HOME}/modchip-build
@@ -55,11 +59,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # ----------------------------------------------------------------- constants --
+# The engine pin follows release_manifest.json (upstream_llama_cpp +
+# patch_file): v3.3.0 is `017c3a785` / b12981 + llama-modchip-v3.3.  The SVG
+# patch is the v2 3-hunk set (image_size override, tiles gate, f16 rel-pos
+# mask); it applies to the pristine v3.3 base AND on top of llama-modchip-v3.3
+# (both verified with `git apply --check`).
 LLAMA_REPO="ggml-org/llama.cpp"
-LLAMA_SHA="46eb1742db6d2caec1bfa848c5702b1bdcc815e5"
-LLAMA_BUILD_NUM="12604"
-MODCHIP_PATCH="${REPO_ROOT}/patches/llama-modchip-v3.2.patch"
-SVG_PATCH="${REPO_ROOT}/patches/upstream/unlimited-svg-mtmd-v1.patch"
+LLAMA_SHA="017c3a785bf2118947b3593f5f7696d4225f0306"
+LLAMA_BUILD_NUM="12981"
+MODCHIP_PATCH="${REPO_ROOT}/patches/llama-modchip-v3.3.patch"
+SVG_PATCH="${REPO_ROOT}/patches/upstream/unlimited-svg-mtmd-v2.patch"
 
 BUILD_ROOT="${MODCHIP_BUILD_DIR:-${NVME:-$HOME}/modchip-build}"
 # MINOR 6: the WORKSPACE_DIR default is intentionally modchip's own
@@ -115,6 +124,13 @@ while [[ $# -gt 0 ]]; do
         --out)
             [[ $# -ge 2 ]] || die "--out needs a directory"
             OUT_DIR="$2"; shift 2 ;;
+        --print-pins)
+            # repo-relative patch paths: this line is quoted into reports and
+            # must not leak a host path
+            printf '{"repo":"%s","commit":"%s","build_number":"%s","modchip_patch":"%s","svg_patch":"%s"}\n' \
+                "$LLAMA_REPO" "$LLAMA_SHA" "$LLAMA_BUILD_NUM" \
+                "${MODCHIP_PATCH#"$REPO_ROOT"/}" "${SVG_PATCH#"$REPO_ROOT"/}"
+            exit 0 ;;
         --help|-h)   usage; exit 0 ;;
         *) printf '[!] ERROR: unknown argument: %s\n' "$1" >&2; usage >&2; exit 1 ;;
     esac
@@ -474,7 +490,7 @@ assert_pristine() {
 }
 
 # -------------------------------------------------------------- apply_patches --
-# apply_patches <tree>  — modchip v3.2 first, then the 2-hunk SVG patch.
+# apply_patches <tree>  — modchip v3.3 first, then the 3-hunk SVG patch.
 # Already-applied patches are detected with --reverse --check and skipped.
 apply_patches() {
     local tree="$1"
