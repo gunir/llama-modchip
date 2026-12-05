@@ -41,8 +41,10 @@ content is corrected:
         ABORT_CONVERTER; it separates "our TEXT conversion is wrong" from
         "our mmproj/metadata is wrong"
 
-UPSTREAM COMPARISON ARMS (added for the upstream-vs-local bake-off; they NEVER
-participate in the §6.3 ship rule — decide() only reads V_A/V_A2/V_B/V_C):
+UPSTREAM COMPARISON ARMS (added for the upstream-vs-local bake-off). They are
+NON-SHIPPING arms, which under the rewritten rule means they ARE the baseline
+pool: `decide()` blocks on the best non-shipping arm actually run (V_B, V_C,
+V_U, V_UM — `--baseline` to narrow it), never on `V_B` by name:
 
   V_U   upstream's shipped preset: Synchopate-Unlimited-SVG-Q8_0.gguf (quant-
         matched to V_A) + upstream's mmproj (tensor-identical projector to
@@ -63,19 +65,45 @@ NOTE ON `sft/Unlimited-SVG-Q8_0-sft.gguf` (the V_A2 input): it is a BENCH
 INPUT ONLY.  It must NEVER be installed into `${WORKSPACE_DIR}/models/svg`
 (the `local` shipping channel); it lives under `${MODCHIP_SVG_DIST}/sft/`.
 
-THE SHIP RULE (§6.3, implemented verbatim by decide())
--------------------------------------------------------
-Ship V_A (or V_A2, whichever wins) iff, across the corpus:
-  valid_xml == all  AND  truncated == 0  AND  n_image_elems == 0
-  AND mean aspect_err_ink <= mean aspect_err_ink(V_B)
-  AND the §6.5 log check reports image_size=2048 tiles=0 for the shipping arm
-  AND (if a renderer resolved) mean iou_ink >= mean iou_ink(V_B) + 0.02
-  AND (if V_C ran) iou_ink >= iou_ink(V_C) - 0.01
-plus the three clauses: renderer-less -> TIE_TIER1_ONLY (ship iff
-aspect_err_ink <= 0.5 x V_B); failing ONLY the Tier-2 margin -> FALLBACK_REF
-(a LEGITIMATE PASSING OUTCOME, not an error path: it means "the vendor
-premise did not pay off, ship the reference channel"); Tier-1 failure / tiles
-!= 0 / V_C != V_B -> ABORT_CONVERTER.  Only Tier-1 metrics may block (§5).
+THE SHIP RULE (§6.3, implemented by decide()) — PAIRED / NOISE-AWARE /
+BASELINE-FLEXIBLE.  Rewritten after measurement, NOT after the plan: the
+published run said SHIP_LOCAL and a re-run of the IDENTICAL command said
+ABORT_CONVERTER, because a 6-image MEAN was compared against the literal V_B
+and one malformed XML document in one arm moved the other arm's score.  What
+the measurements forced into the rule:
+
+  1. REPEATS (`--repeats N`, default 3).  Each corpus image is traced N times,
+     each time in a FRESH server session (a second request inside a live
+     session is an automatic prefix-cache hit: measured prompt eval 21.0 s ->
+     0.02 s, i.e. it measures nothing).  Every row is kept, tagged `repeat`.
+  2. PAIRED.  Per image take the MEDIAN over its repeats, then compare arms on
+     the per-image DELTAS, over the images that are Tier-1 clean in BOTH arms
+     (rows dropped from the pairing are printed).  At temp 0 a single sample of
+     one image swings by up to 0.46 iou, so an unpaired mean is noise.
+  3. BASELINE.  `--baseline V_B,V_U,V_UM` (default: every non-shipping arm
+     actually run).  The rule blocks on the BEST of them, not on `V_B` by name,
+     and reports every pairwise margin.
+  4. DECISION.  Ship the winning local arm iff, on the paired Tier-1-clean
+     images:
+       Tier-1 clean for the shipping arm on EVERY repeat (valid_xml all,
+       truncated 0, n_image_elems 0) AND its own §6.5 log says 2048/0 tiles
+       AND paired median aspect_err_ink is no WORSE than the baseline's (the
+       guard, still blocking, now paired-and-clean-only so one arm's malformed
+       document cannot flip the other arm's verdict)
+       AND mean(paired iou_ink delta) > 0
+       AND one-sided bootstrap OVER IMAGES p < 0.05
+       AND mean(paired iou_ink delta) >= --min-margin (default 0.02)
+     The noise quant (each arm's within-arm repeat swing per image) is
+     reported next to every delta, and `statistical_power` says what the run
+     could resolve: with --repeats 1 the JSON says "single-sample — not
+     decisive" and the rule WILL NOT ship on it.
+  5. Verdicts and exits are unchanged: SHIP_LOCAL 0, FALLBACK_REF 10 (a
+     LEGITIMATE PASSING OUTCOME: the vendor premise did not pay off, ship the
+     reference channel), ABORT_CONVERTER 20 (Tier-1 / provenance / the aspect
+     guard / V_C != V_B: our conversion is wrong), TIE_TIER1_ONLY 30 (no
+     paired Tier-2 metric at all: renderer-less), INCOMPLETE_RUN 75.
+     Only Tier-1 metrics and the aspect guard may block (§5).
+
 
 WHY V_B/V_C DO NOT GO THROUGH `raster_to_svg()`
 ------------------------------------------------
@@ -95,9 +123,14 @@ svg_corpus / svg_fidelity / svg_helper).  No `match`, no 3.12+ syntax.
 CLI
 ---
   python3 scripts/bench_unlimited_svg.py \
-      --variants V_A,V_A2,V_B --max-tokens 30000 --image-deadline 1500 \
+      --variants V_A,V_A2,V_B --repeats 3 --min-margin 0.02 \
+      --max-tokens 30000 --image-deadline 1500 \
       --out benchmarks/results/unlimited_svg_preproc_gate_v1.json \
       --md benchmarks/QUALITY_GATE_UNLIMITED_SVG.md
+
+  python3 scripts/bench_unlimited_svg.py --rescore benchmarks/results/x.json \
+      --rescore-svg ${MODCHIP_SVG_DIST}/bench --images a,b --out /dev/null
+      (re-runs decide() over STORED rows/SVGs; starts no server)
 
   --resume            keep completed variants/images from an existing --out
   --images a,b,c      subset (stems)
@@ -137,6 +170,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -187,17 +221,28 @@ VERDICT_EXIT: Dict[str, int] = {
 
 #: the rule text that lands verbatim in decision.rule and in the Markdown
 SHIP_RULE = (
-    "§6.3: ship the winning local arm iff, across the corpus, valid_xml == all "
-    "AND truncated == 0 AND n_image_elems == 0 AND mean aspect_err_ink <= mean "
-    "aspect_err_ink(V_B) AND the §6.5 log check reports image_size=2048 "
-    "tiles=0 for the shipping arm AND (renderer resolved) mean iou_ink >= mean "
-    "iou_ink(V_B) + 0.02 AND (V_C ran) iou_ink >= iou_ink(V_C) - 0.01. "
-    "Renderer-less (Tier-2 null for both arms) -> TIE_TIER1_ONLY, ship iff "
-    "aspect_err_ink <= 0.5 x aspect_err_ink(V_B). Failing ONLY the Tier-2 "
-    "margin -> FALLBACK_REF (a legitimate passing outcome: delete N1, pin the "
-    "ref channel). Tier-1 failure, tiles != 0, or V_C != V_B -> "
-    "ABORT_CONVERTER. Paper promotion (M9) only if iou margin >= 0.05 or "
-    "aspect_err_ink improves >= 3x. "
+    "§6.3 (paired / noise-aware / baseline-flexible, rewritten after "
+    "measurement): trace every corpus image --repeats N times, ONE FRESH "
+    "SERVER SESSION PER REPEAT (a repeat inside a live session is a "
+    "prefix-cache hit and measures nothing). Ship the winning local arm iff, on "
+    "the images that are Tier-1 clean in BOTH arms: valid_xml == all AND "
+    "truncated == 0 AND n_image_elems == 0 on EVERY repeat AND the §6.5 log "
+    "check reports image_size=2048 tiles=0 for the shipping arm's own log AND "
+    "the PAIRED median aspect_err_ink is no worse than the baseline's (a "
+    "blocking guard, computed on paired clean rows only so one arm's malformed "
+    "document cannot flip the other arm's verdict) AND mean(paired iou_ink "
+    "delta of per-image medians) > 0 AND a one-sided bootstrap OVER IMAGES "
+    "gives p < 0.05 AND that mean >= --min-margin (default 0.02). The baseline "
+    "is the BEST non-shipping arm actually run (--baseline to name them), not "
+    "the literal V_B; every pairwise margin and both arms' within-arm repeat "
+    "swing (the noise quant) are reported next to the verdict. No paired "
+    "Tier-2 metric at all (renderer-less) -> TIE_TIER1_ONLY, ship iff "
+    "aspect_err_ink <= 0.5 x the baseline's. Anything else that fails the "
+    "paired test -> FALLBACK_REF (a legitimate passing outcome: delete N1, pin "
+    "the ref channel). Tier-1 failure, tiles != 0, the aspect guard, or V_C != "
+    "V_B -> ABORT_CONVERTER. --repeats 1 sets statistical_power to "
+    "'single-sample - not decisive' and cannot ship. Paper promotion (M9) only "
+    "if the paired iou margin >= 0.05 or aspect_err_ink improves >= 3x. "
     "LABEL CORRECTION vs the plan's arm table: the vendor prompt is the literal "
     "\"<image> SVG:\" (modeling_unlimitedsvg.py:741 uses sft_format='plain'), "
     "which is what the passthrough template writes, so V_A = passthrough = the "
@@ -457,12 +502,45 @@ VARIANTS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# --------------------------------------------------------------- row keys --
+#: `Arm.score` is keyed by a ROW key so that repeats can live in one arm
+#: without losing the (image, repeat) identity. Repeat 1 keeps the bare image
+#: name, so the published gate JSON and every --resume file written before the
+#: `--repeats` flag load unchanged.
+
+_ROW_SUFFIX_RE = re.compile(r"^(.*)#r(\d+)$")
+DEFAULT_REPEATS = 3          #: fresh server session per repeat
+_BOOTSTRAP_N = 4000          #: resamples for the one-sided image bootstrap
+_BOOTSTRAP_SEED = 0x5C0FFEE   #: fixed: the p-value must be reproducible
+
+
+def row_key(name: str, repeat: int = 1) -> str:
+    """'icon_ring' for repeat 1, 'icon_ring#r2' for repeat 2."""
+    try:
+        r = int(repeat)
+    except (TypeError, ValueError):
+        r = 1
+    return name if r <= 1 else "%s#r%d" % (name, r)
+
+
+def row_parts(key: str) -> Tuple[str, int]:
+    """Inverse of row_key(): ('icon_ring', 2). A bare name is repeat 1."""
+    m = _ROW_SUFFIX_RE.match(key or "")
+    if not m:
+        return key or "", 1
+    return m.group(1), int(m.group(2))
+
+
 @dataclass
 class ImageRun:
-    """One (arm, corpus image) measurement — the N19 `images[]` row."""
+    """One (arm, corpus image, repeat) measurement — the N19 `images[]` row."""
 
     name: str = ""
     temp: float = 0.0
+    #: 1-based index of the fresh server session this row came from. Rows are
+    #: NOT collapsed: one row per (image, repeat) is what makes the §6.3
+    #: comparison PAIRED, and it is what the crash-resume bookkeeping needs.
+    repeat: int = 1
     # ---- Tier-1 (§5: may block) ------------------------------------------
     valid_xml: bool = False
     has_close_tag: bool = False
@@ -500,6 +578,7 @@ class ImageRun:
     def to_record(self) -> Dict[str, Any]:
         return {
             "name": self.name,
+            "repeat": self.repeat,
             "temp": self.temp,
             "valid_xml": self.valid_xml,
             "truncated": self.truncated,
@@ -574,7 +653,7 @@ class Arm:
 
     # -- serialisation ----------------------------------------------------
     def to_record(self) -> Dict[str, Any]:
-        names = sorted(self.score.keys())
+        names = sorted(self.score.keys(), key=row_parts)
         return {
             "variant": self.variant,
             "binary": display(self.binary),
@@ -637,10 +716,30 @@ class Arm:
         arm.complete = bool(rec.get("complete", False))
         for row in rec.get("images") or []:
             ir = ImageRun.from_record(row)
-            arm.score[ir.name] = ir
+            arm.score[row_key(ir.name, ir.repeat)] = ir
         return arm
 
     # -- queries ----------------------------------------------------------
+    def row(self, name: str, repeat: int = 1) -> Optional[ImageRun]:
+        return self.score.get(row_key(name, repeat))
+
+    def images(self) -> List[str]:
+        """Distinct corpus images this arm has at least one row for."""
+        return sorted({row_parts(k)[0] for k in self.score})
+
+    def rows_for(self, name: str) -> List[ImageRun]:
+        """Every repeat we have for one image, ordered by repeat."""
+        rows = [(row_parts(k)[1], ir) for k, ir in self.score.items()
+                if row_parts(k)[0] == name]
+        return [ir for _, ir in sorted(rows, key=lambda t: t[0])]
+
+    def all_rows(self) -> List[ImageRun]:
+        return [self.score[k] for k in sorted(self.score.keys(), key=row_parts)]
+
+    def n_repeats(self) -> int:
+        """Max repeat index present (1 for a single-sample arm)."""
+        return max([row_parts(k)[1] for k in self.score] or [0])
+
     def values(self, key: str) -> List[Any]:
         out = []
         for ir in self.score.values():
@@ -660,7 +759,9 @@ class Arm:
             return (sum(vals) / len(vals)) if vals else None
 
         return {
-            "n_images": n,
+            "n_images": len({row_parts(k)[0] for k in self.score}),
+            "n_rows": n,
+            "n_repeats": self.n_repeats(),
             "valid_xml": sum(1 for r in runs if r.valid_xml),
             "truncated": sum(1 for r in runs if r.truncated),
             "n_image_elems": sum(int(r.n_image_elems or 0) for r in runs),
@@ -1212,7 +1313,28 @@ def stop_arm_server(arm: Arm) -> None:
 
 # ------------------------------------------------------------------ run ---
 
-def make_arm(variant: str, files: Dict[str, str], temp: float) -> Arm:
+def apply_repeat_paths(arm: Arm, repeat: int) -> Arm:
+    """Point an arm's scratch roots at ONE repeat.
+
+    Repeat 1 keeps the historical `<bench>/<VARIANT>/{ws,svg}` layout (the
+    published runs stay reproducible); repeat n > 1 gets
+    `<bench>/r<n>/<VARIANT>/...`. Every (arm, repeat) pair is its OWN server
+    session, which is the point: a second request inside a live session is an
+    automatic prefix-cache hit (measured: prompt_eval 21.0 s -> 0.02 s) and
+    measures nothing about the arm.
+    """
+    root = bench_root() if int(repeat) <= 1 else os.path.join(bench_root(),
+                                                              "r%d" % int(repeat))
+    arm.workspace = os.path.join(root, arm.variant, "ws")
+    arm.out_dir = os.path.join(root, arm.variant, "svg")
+    arm.log_path = os.path.join(arm.workspace, "logs", "svg_server.log")
+    os.makedirs(arm.out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(arm.log_path), exist_ok=True)
+    return arm
+
+
+def make_arm(variant: str, files: Dict[str, str], temp: float,
+             repeat: int = 1) -> Arm:
     spec = VARIANTS[variant]
     arm = Arm()
     arm.variant = variant
@@ -1225,13 +1347,7 @@ def make_arm(variant: str, files: Dict[str, str], temp: float) -> Arm:
     arm.expect_2048 = bool(spec["expect_2048"])
     arm.port = int(spec["port"])
     arm.temp = float(temp)
-    root = os.path.join(bench_root(), variant)
-    arm.workspace = os.path.join(root, "ws")
-    arm.out_dir = os.path.join(root, "svg")
-    arm.log_path = os.path.join(arm.workspace, "logs", "svg_server.log")
-    os.makedirs(arm.out_dir, exist_ok=True)
-    os.makedirs(os.path.dirname(arm.log_path), exist_ok=True)
-    return arm
+    return apply_repeat_paths(arm, repeat)
 
 
 def arm_missing_files(arm: Arm) -> List[str]:
@@ -1244,19 +1360,25 @@ def run_arm(arm: Arm, images: List[CorpusImage], *, gate: "Gate",
             deadline_s: float = DEFAULT_IMAGE_DEADLINE_S,
             renderer: str = "auto", mode: str = "icon",
             seed: Optional[int] = None, wait_s: float = DEFAULT_WAIT_READY_S,
+            repeat: int = 1,
             log: Callable[[str], None] = _log) -> Arm:
     """Start this arm's server, trace every pending corpus image, score it,
-    save the gate JSON after EVERY image, tear the server down."""
+    save the gate JSON after EVERY image, tear the server down.
+
+    ONE server session per call, so `--repeats N` (one call per repeat) is
+    also one fresh session per repeat — never a prefix-cache hit.
+    """
+    apply_repeat_paths(arm, repeat)
     todo = [c for c in images
-            if c.name not in arm.score or arm.score[c.name].error]
+            if not arm.row(c.name, repeat) or arm.row(c.name, repeat).error]
     if not todo:
-        arm.complete = True
+        arm.complete = arm_complete(arm, images, gate.repeats())
         return arm
     saved_env = {k: os.environ.get(k) for k in _ARM_ENV_KEYS}
     try:
         return _run_arm_inner(arm, todo, gate=gate, max_tokens=max_tokens,
                               deadline_s=deadline_s, renderer=renderer, mode=mode,
-                              seed=seed, wait_s=wait_s, log=log)
+                              seed=seed, wait_s=wait_s, repeat=repeat, log=log)
     finally:
         for k, v in saved_env.items():
             if v is None:
@@ -1267,7 +1389,7 @@ def run_arm(arm: Arm, images: List[CorpusImage], *, gate: "Gate",
 
 def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
                    max_tokens: int, deadline_s: float, renderer: str, mode: str,
-                   seed: Optional[int], wait_s: float,
+                   seed: Optional[int], wait_s: float, repeat: int,
                    log: Callable[[str], None]) -> Arm:
     """Body of run_arm(), with the environment save/restore handled outside."""
     missing = arm_missing_files(arm)
@@ -1321,7 +1443,8 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
             for img in todo:
                 cursor.reset()
                 t0 = time.monotonic()
-                run = ImageRun(name=img.name, temp=arm.temp)
+                key = row_key(img.name, repeat)
+                run = ImageRun(name=img.name, temp=arm.temp, repeat=repeat)
                 # fairness: the digest of the raster THIS arm is about to send
                 run.prepared_sha256 = prepared_raster_sha(img, arm.workspace)
                 try:
@@ -1330,9 +1453,9 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
                 except svg_helper.HelperError as exc:
                     run.error = "%s" % exc
                     run.wall_s = time.monotonic() - t0
-                    arm.score[img.name] = run
+                    arm.score[key] = run
                     gate.save()
-                    log("%s/%s: ERROR %s" % (arm.variant, img.name, exc))
+                    log("%s/%s r%d: ERROR %s" % (arm.variant, img.name, repeat, exc))
                     break
                 wall_s = time.monotonic() - t0
                 # the print_timing block lands in the log AFTER the response is
@@ -1386,17 +1509,17 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
                         run.truncated_by = "max_tokens"
                     else:
                         run.truncated_by = "model"
-                arm.score[img.name] = run
+                arm.score[key] = run
                 gate.save()
-                log("%s/%s: valid=%s trunc=%s aerr=%s iou=%s tok=%d wall=%.1fs "
-                    "(prompt %.1fs, decode %.2f t/s)"
-                    % (arm.variant, img.name, run.valid_xml, run.truncated,
+                log("%s/%s r%d: valid=%s trunc=%s aerr=%s iou=%s tok=%d wall=%.1fs "
+                    "(prompt %.1fs, decode %.2f t/s%s)"
+                    % (arm.variant, img.name, repeat, run.valid_xml, run.truncated,
                        _fmt(run.aspect_err_ink), _fmt(run.iou_ink), run.gen_tokens,
-                       run.wall_s, run.prompt_eval_s, run.decode_tps))
+                       run.wall_s, run.prompt_eval_s, run.decode_tps,
+                       ", timings MISSING" if run.timings_missing else ""))
         finally:
             stop_arm_server(arm)
-        arm.complete = all(c.name in arm.score and not arm.score[c.name].error
-                           for c in gate.images)
+        arm.complete = arm_complete(arm, gate.images, gate.repeats())
     except svg_helper.HelperError as exc:
         arm.error = str(exc)
         log("[!] %s: %s" % (arm.variant, exc))
@@ -1409,6 +1532,26 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
 
 # --------------------------------------------------------------- decision --
 
+#: the paired primary metric (higher is better) and the paired GUARD (lower is
+#: better). aspect_err_ink stayed blocking, but it is now evaluated PAIRED and
+#: on Tier-1-clean rows only, so a malformed document in one arm can no longer
+#: make the other arm look right (or wrong) — that flip cost a SHIP_LOCAL /
+#: ABORT_CONVERTER disagreement between two runs of one command.
+PRIMARY_METRIC = "iou_ink"
+GUARD_METRIC = "aspect_err_ink"
+
+#: the arms that can ship (V_A2 is the plan's template hypothesis)
+SHIPPING_VARIANTS = ("V_A", "V_A2")
+
+#: the paired mean iou_ink advantage the shipping arm must show
+DEFAULT_MIN_MARGIN = 0.02
+
+#: what the JSON says when the run has one sample per image
+SINGLE_SAMPLE_POWER = "single-sample — not decisive"
+
+_INF = float("inf")
+
+
 @dataclass
 class Decision:
     verdict: str = "INCOMPLETE_RUN"
@@ -1420,6 +1563,8 @@ class Decision:
     tier1_pass: bool = False
     tier2_measured: bool = False
     paper_promotion: bool = False
+    #: "paired: N repeats x M images" or SINGLE_SAMPLE_POWER, never silent
+    statistical_power: str = ""
     detail: Dict[str, Any] = field(default_factory=dict)
 
     def to_record(self) -> Dict[str, Any]:
@@ -1432,6 +1577,7 @@ class Decision:
             "tier1_pass": self.tier1_pass,
             "tier2_measured": self.tier2_measured,
             "paper_promotion": self.paper_promotion,
+            "statistical_power": self.statistical_power,
             "reasons": list(self.reasons),
             "detail": self.detail,
         }
@@ -1445,22 +1591,39 @@ def _fmt(v: Optional[float], nd: int = 4) -> str:
     return str(v)
 
 
+def arm_complete(arm: Arm, images: List[CorpusImage], repeats: int = 1) -> bool:
+    """Crash-resume predicate: every requested (image, repeat) row exists and
+    carried no error. Repeat 1 alone keeps the pre-`--repeats` semantics."""
+    reps = max(1, int(repeats))
+    for img in images:
+        for r in range(1, reps + 1):
+            row = arm.row(img.name, r)
+            if row is None or row.error:
+                return False
+    return True
+
+
 def tier1_failures(arm: Arm) -> List[str]:
-    """§5 Tier-1 blockers + the §6.5 log check, per arm (empty list = pass)."""
+    """§5 Tier-1 blockers + the §6.5 log check, per arm (empty list = pass).
+
+    EVERY row counts: with --repeats the same image is traced N times, and one
+    malformed document in one session is a Tier-1 failure (the point of the
+    repeats is that a converter that breaks 1 time in 3 does not ship). The
+    message names (image, repeat) so a reader sees 1/18, not 18/18."""
     out: List[str] = []
     if arm.error:
         out.append("%s: arm error: %s" % (arm.variant, arm.error))
-    runs = list(arm.score.values())
+    runs = arm.all_rows()
     if not runs:
         out.append("%s: no images measured" % arm.variant)
         return out
-    bad_valid = [r.name for r in runs if not r.valid_xml]
+    bad_valid = ["%s r%d" % (r.name, r.repeat) for r in runs if not r.valid_xml]
     if bad_valid:
         out.append("%s: valid_xml false on %s" % (arm.variant, ", ".join(bad_valid)))
-    trunc = [r.name for r in runs if r.truncated]
+    trunc = ["%s r%d" % (r.name, r.repeat) for r in runs if r.truncated]
     if trunc:
         out.append("%s: truncated != 0 on %s" % (arm.variant, ", ".join(trunc)))
-    imgs = [r.name for r in runs if r.n_image_elems]
+    imgs = ["%s r%d" % (r.name, r.repeat) for r in runs if r.n_image_elems]
     if imgs:
         out.append("%s: n_image_elems > 0 on %s" % (arm.variant, ", ".join(imgs)))
     if arm.expect_2048 and (arm.image != 2048 or (arm.tiles or 0) != 0):
@@ -1472,6 +1635,162 @@ def tier1_failures(arm: Arm) -> List[str]:
 def _mean_of(arm: Arm, key: str) -> Optional[float]:
     vals = arm.values(key)
     return (sum(vals) / len(vals)) if vals else None
+
+
+def _mean(vals: List[float]) -> Optional[float]:
+    vals = [v for v in vals if v is not None]
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def _median(vals: List[float]) -> Optional[float]:
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    n = len(vals)
+    mid = n // 2
+    return vals[mid] if n % 2 else 0.5 * (vals[mid - 1] + vals[mid])
+
+
+def per_image_median(arm: Arm, key: str) -> Dict[str, float]:
+    """median over the repeats of each image. An image with no usable row is
+    absent, never zero (None means "not measured", §5)."""
+    out: Dict[str, float] = {}
+    for name in arm.images():
+        vals = [getattr(r, key) for r in arm.rows_for(name)
+                if getattr(r, key, None) is not None]
+        med = _median(vals)
+        if med is not None:
+            out[name] = med
+    return out
+
+
+def tier1_clean_images(arm: Arm) -> Dict[str, bool]:
+    """image -> True when EVERY repeat of it is valid_xml, not truncated and
+    free of <image> elements. Paired comparisons run on clean images only,
+    in BOTH arms, which is what stops one arm's bad document from being
+    scored against the other arm's good one."""
+    out: Dict[str, bool] = {}
+    for name in arm.images():
+        rows = arm.rows_for(name)
+        out[name] = bool(rows) and all(r.valid_xml and not r.truncated
+                                       and not r.n_image_elems and not r.error
+                                       for r in rows)
+    return out
+
+
+def noise_quant(arm: Arm, key: str = PRIMARY_METRIC) -> Dict[str, Any]:
+    """Within-arm repeat swing per image (max - min over the repeats of the
+    raw rows): the resolution FLOOR. A per-image delta smaller than this is
+    not evidence about anything, which is the whole reason §6.3 is paired."""
+    per: Dict[str, Any] = {}
+    for name in arm.images():
+        vals = [getattr(r, key) for r in arm.rows_for(name)
+                if getattr(r, key, None) is not None]
+        if not vals:
+            continue
+        per[name] = {"values": [round(v, 6) for v in vals],
+                     "median": round(_median(vals) or 0.0, 6),
+                     "spread": round(max(vals) - min(vals), 6)}
+    spreads = [v["spread"] for v in per.values()]
+    return {
+        "metric": key,
+        "per_image": per,
+        "mean_within_arm_repeat_spread": round(_mean(spreads) or 0.0, 6)
+                                        if spreads else None,
+        "worst_within_arm_repeat_spread": round(max(spreads), 6) if spreads else None,
+    }
+
+
+def bootstrap_p_positive(deltas: List[float],
+                         n_resamples: int = _BOOTSTRAP_N,
+                         seed: int = _BOOTSTRAP_SEED) -> Tuple[Optional[float],
+                                                               Optional[List[float]]]:
+    """One-sided bootstrap over IMAGES for H1: mean(delta) > 0.
+
+    The resampling unit is the IMAGE (the paired per-image median delta), not
+    the row: repeats of one image are not independent evidence, and 6 images
+    is 6 observations however many times they were traced. p is the share of
+    resampled means at or below zero (with the +1/+1 continuity correction, so
+    p is never reported as 0). Returns (p, 95% percentile CI of the mean)."""
+    vals = [d for d in deltas if d is not None]
+    k = len(vals)
+    if k == 0:
+        return None, None
+    rng = random.Random(seed)
+    means: List[float] = []
+    for _ in range(int(n_resamples)):
+        pick = [vals[rng.randrange(k)] for _ in range(k)]
+        means.append(sum(pick) / k)
+    means.sort()
+    below = sum(1 for m in means if m <= 0.0)
+    p = (below + 1) / (n_resamples + 1)
+    last = len(means) - 1
+    ci = [round(means[int(0.025 * last)], 6), round(means[int(0.975 * last)], 6)]
+    return round(p, 6), ci
+
+
+def paired_compare(ship: Arm, base: Arm, key: str) -> Dict[str, Any]:
+    """The §6.3 comparison: per-image median over repeats, then the PAIRED
+    delta against `base`, on the images BOTH arms measured on EVERY repeat and
+    that are Tier-1 clean in BOTH arms.
+
+    Every row dropped from the pairing is listed in `rows_excluded` with the
+    arm and the reason, because "which images did the verdict rest on" is the
+    first thing the next reader has to be able to check."""
+    ship_med = per_image_median(ship, key)
+    base_med = per_image_median(base, key)
+    ship_clean = tier1_clean_images(ship)
+    base_clean = tier1_clean_images(base)
+    paired: List[str] = []
+    excluded: List[Dict[str, str]] = []
+
+    def drop(name: str, arm_v: str, reason: str) -> None:
+        excluded.append({"image": name, "arm": arm_v, "reason": reason})
+
+    for name in sorted(set(ship_med) | set(base_med)):
+        if name not in ship_med:
+            drop(name, ship.variant, "no %s row" % key)
+        elif name not in base_med:
+            drop(name, base.variant, "no %s row" % key)
+        elif not ship_clean.get(name, False):
+            drop(name, ship.variant, "not Tier-1 clean in every repeat")
+        elif not base_clean.get(name, False):
+            drop(name, base.variant, "not Tier-1 clean in every repeat")
+        else:
+            paired.append(name)
+    deltas = {n: ship_med[n] - base_med[n] for n in paired}
+    vals = [deltas[n] for n in paired]
+    p, ci = bootstrap_p_positive(vals)
+    spread = noise_quant(ship, key)
+    spread_b = noise_quant(base, key)
+    return {
+        "metric": key,
+        "shipping": ship.variant,
+        "baseline": base.variant,
+        "n_paired": len(paired),
+        "images_paired": paired,
+        "rows_excluded": excluded,
+        "per_image_median": {ship.variant: {n: round(ship_med[n], 6) for n in paired},
+                             base.variant: {n: round(base_med[n], 6) for n in paired}},
+        "per_image_median_delta": {n: round(deltas[n], 6) for n in paired},
+        "mean_paired_delta": (round(_mean(vals), 6) if vals else None),
+        "wins": sum(1 for v in vals if v > 0),
+        "bootstrap_p_one_sided": p,
+        "bootstrap_ci95": ci,
+        "noise_quant": {"shipping": spread, "baseline": spread_b},
+        "noise_worst_of_pair": (max([s for s in
+                                     (spread["worst_within_arm_repeat_spread"],
+                                      spread_b["worst_within_arm_repeat_spread"])
+                                     if s is not None] or [None])),
+    }
+
+
+def _baseline_names(baseline: Any) -> List[str]:
+    if baseline is None:
+        return []
+    if isinstance(baseline, str):
+        return [x.strip() for x in baseline.split(",") if x.strip()]
+    return [str(x).strip() for x in baseline if str(x).strip()]
 
 
 def _iou_measurable(arm: Arm) -> bool:
@@ -1499,158 +1818,268 @@ def _vc_differs_from_vb(vc: Arm, vb: Arm) -> Optional[str]:
 
 
 def _pick_winner(cands: List[Arm]) -> Arm:
-    """Ship V_A (or V_A2, whichever wins): better mean aspect_err_ink first
-    (Tier-1 discriminator), better mean iou_ink as the tie-break, and V_A on a
-    dead tie (it is the artefact that ships)."""
+    """Ship V_A (or V_A2, whichever wins). Ranked on the SAME statistic the
+    ship rule now uses — the mean of the per-image medians of `iou_ink` — with
+    the aspect guard as the tie-break and V_A preferred on a dead tie (it is
+    the artefact that ships)."""
     def key(arm: Arm) -> Tuple[float, float, int]:
-        a = _mean_of(arm, "aspect_err_ink")
-        i = _mean_of(arm, "iou_ink")
-        return (a if a is not None else float("inf"),
-                -i if i is not None else 0.0,
+        i = _mean(list(per_image_median(arm, PRIMARY_METRIC).values()))
+        a = _mean(list(per_image_median(arm, GUARD_METRIC).values()))
+        return (-i if i is not None else _INF,     # no iou: rank LAST
+                a if a is not None else _INF,
                 0 if arm.variant == "V_A" else 1)
     return sorted(cands, key=key)[0]
 
 
-def decide(arms: Dict[str, Arm]) -> Decision:
-    """§6.3 verbatim (see SHIP_RULE).  FALLBACK_REF is a LEGITIMATE PASSING
-    OUTCOME, not an error path: it says the vendor premise did not pay off and
+def _best_baseline(pool: List[Arm], primary: Dict[str, Dict[str, Any]]) -> Arm:
+    """The opponent the shipping arm has to beat: the strongest non-shipping
+    arm ACTUALLY RUN, by its own mean per-image-median iou (falling back to
+    the best aspect_err when the renderer did not resolve). NOT `V_B` by
+    name — with the upstream arms in the run, V_B is not even the point."""
+    def strength(arm: Arm) -> Tuple[float, float]:
+        i = _mean(list(per_image_median(arm, PRIMARY_METRIC).values()))
+        if i is not None:
+            return (-i, 0.0)                       # higher iou = stronger
+        a = _mean(list(per_image_median(arm, GUARD_METRIC).values()))
+        return (0.0, a if a is not None else _INF)  # lower aspect_err = stronger
+    return sorted(pool, key=strength)[0]
+
+
+def decide(arms: Dict[str, Arm], *, baseline: Any = None,
+           min_margin: float = DEFAULT_MIN_MARGIN,
+           p_threshold: float = 0.05) -> Decision:
+    """§6.3 as measured: PAIRED (per-image median over repeats, then the
+    paired delta), NOISE-AWARE (one-sided bootstrap over images + the noise
+    quant reported next to every delta) and BASELINE-FLEXIBLE (the shipping arm
+    is compared against the best non-shipping arm actually run, and every
+    pairwise margin is reported).
+
+    FALLBACK_REF stays a LEGITIMATE PASSING OUTCOME, not an error path: it
+    says the vendor premise did not pay off (or was not shown to have) and
     the reference channel is the honest artefact to ship."""
     det: Dict[str, Any] = {}
 
     def verdict(name: str, reasons: List[str], passed: bool, **kw: Any) -> Decision:
+        power = kw.pop("statistical_power", "")
         d = Decision(verdict=name, exit_code=VERDICT_EXIT[name], passed=passed,
                      reasons=reasons, winner=kw.pop("winner", ""),
                      tier1_pass=kw.pop("tier1_pass", False),
                      tier2_measured=kw.pop("tier2_measured", False),
                      paper_promotion=kw.pop("paper_promotion", False),
-                     detail=kw)
+                     statistical_power=power)
         d.detail.update(det)
+        d.detail.update(kw)
         return d
 
-    vb = arms.get("V_B")
-    locals_ = [a for a in (arms.get("V_A"), arms.get("V_A2"))
-               if a is not None and a.score]
-    if vb is None or not vb.score or not locals_:
+    # ---- the shipping arm(s) --------------------------------------------
+    cands_all = [arms[v] for v in SHIPPING_VARIANTS
+                 if arms.get(v) is not None and arms[v].score]
+    if not cands_all:
         return verdict("INCOMPLETE_RUN",
-                       ["V_B and at least one of V_A/V_A2 with at least one "
-                        "measured image are required before §6.3 can be "
-                        "evaluated (have: %s)"
+                       ["no shipping arm (V_A/V_A2) has any measured row "
+                        "(have: %s)"
                         % ", ".join(sorted(k for k, v in arms.items() if v.score))],
                        False)
-    if vb.error:
-        return verdict("INCOMPLETE_RUN", ["V_B arm error: %s" % vb.error], False)
 
-    # ---- Tier-1 (may block) ---------------------------------------------
-    per_arm: Dict[str, List[str]] = {}
-    for a in locals_:
-        per_arm[a.variant] = tier1_failures(a)
-    aerr_b = _mean_of(vb, "aspect_err_ink")
-    aspect_notes: Dict[str, Any] = {}
-    aspect_fails: Dict[str, List[str]] = {}
-    cands: List[Arm] = []
-    for a in locals_:
-        fails = list(per_arm[a.variant])
-        aerr = _mean_of(a, "aspect_err_ink")
-        ratio = (aerr / aerr_b) if (aerr is not None and aerr_b) else None
-        note = {
-            "aspect_err_ink": aerr, "vs_vb": ratio,
-            "iou_ink": _mean_of(a, "iou_ink"),
-            "aspect_err_ink_exceeds_vb": bool(
-                aerr is not None and aerr_b is not None and aerr > aerr_b),
-        }
-        aspect_notes[a.variant] = note
-        if aerr is None or aerr_b is None:
-            msg = ("%s: aspect_err_ink not measurable (mean %s, V_B %s) — the "
-                   "Tier-1 discriminator cannot be evaluated"
-                   % (a.variant, _fmt(aerr), _fmt(aerr_b)))
-            fails.append(msg)
-            aspect_fails[a.variant] = [msg]
-        elif aerr > aerr_b:
-            msg = ("%s: mean aspect_err_ink %s > mean aspect_err_ink(V_B) %s"
-                   % (a.variant, _fmt(aerr), _fmt(aerr_b)))
-            fails.append(msg)
-            aspect_fails[a.variant] = [msg]
-        if not fails:
-            cands.append(a)
+    # ---- the baseline pool ----------------------------------------------
+    wanted = _baseline_names(baseline)
+    pool: List[Arm] = []
+    not_run: List[str] = []
+    for name in wanted:
+        arm = arms.get(name)
+        if arm is None or not arm.score:
+            not_run.append(name)
+        else:
+            pool.append(arm)
+    if not wanted:
+        pool = [a for v, a in sorted(arms.items())
+                if v not in SHIPPING_VARIANTS and a.score]
+    det["baselines_requested"] = wanted or ["<best non-shipping arm actually run>"]
+    det["baselines_run"] = [a.variant for a in pool]
+    if not pool:
+        return verdict("INCOMPLETE_RUN",
+                       ["--baseline named %s but none of them has measured "
+                        "rows; the ship rule needs a non-shipping arm to be "
+                        "paired against" % ", ".join(sorted(not_run or wanted))],
+                       False)
+
+    # ---- Tier-1 (blocks) + the shipping arm's OWN log provenance ---------
+    per_arm: Dict[str, List[str]] = {a.variant: tier1_failures(a)
+                                      for a in cands_all}
     det["tier1"] = per_arm
-    det["aspect_vs_vb"] = aspect_notes
-    det["aspect_err_ink_vb"] = aerr_b
+    cands = [a for a in cands_all if not per_arm[a.variant]]
     if not cands:
-        reasons = ([x for a in locals_ for x in per_arm[a.variant]]
-                   + [x for a in locals_ for x in aspect_fails.get(a.variant, [])])
-        reasons.append("Tier-1 failure (incl. the aspect_err_ink <= V_B and the "
-                       "image_size=2048/tiles=0 log checks) -> our "
-                       "conversion/patch is wrong; fix N3/N1, do not ship")
+        reasons = [x for a in cands_all for x in per_arm[a.variant]]
+        reasons.append("Tier-1 failure (valid_xml / truncated / n_image_elems on "
+                       "any repeat of any image, or the image_size=2048/tiles=0 "
+                       "log check) -> our conversion/patch is wrong; fix N3/N1, "
+                       "do not ship")
         return verdict("ABORT_CONVERTER", reasons, False, tier1_pass=False)
-
     winner = _pick_winner(cands)
-    aerr_w = _mean_of(winner, "aspect_err_ink")
+    det["repeats"] = {"shipping": winner.n_repeats(),
+                      **{a.variant: a.n_repeats() for a in pool}}
+    power = SINGLE_SAMPLE_POWER if winner.n_repeats() <= 1 else (
+        "paired: %d repeats per image (bootstrap over images, n pending)"
+        % winner.n_repeats())
 
-    # ---- Tier-2 (the margin decides SHIP vs FALLBACK_REF) ----------------
-    tier2 = _iou_measurable(winner) and _iou_measurable(vb)
-    if not tier2:
-        # renderer-less (Tier-2 null for BOTH arms): TIE_TIER1_ONLY
-        ship_ok = aerr_w is not None and aerr_b is not None and aerr_w <= 0.5 * aerr_b
-        rend = next((r.renderer for r in winner.score.values()), "none")
-        reasons = [
-            "renderer=%s: Tier-2 (iou_ink/mae_luma) unmeasured for both arms -> "
-            "TIE_TIER1_ONLY (fidelity: unmeasured)" % rend,
-            "ship iff aspect_err_ink(%s)=%s <= 0.5 x aspect_err_ink(V_B)=%s -> %s"
-            % (winner.variant, _fmt(aerr_w), _fmt(aerr_b),
-               "SHIP on Tier-1 evidence" if ship_ok else "do NOT ship on Tier-1 alone"),
-        ]
-        return verdict("TIE_TIER1_ONLY", reasons, bool(ship_ok),
-                       winner=winner.variant, tier1_pass=True,
-                       tier2_measured=False,
-                       aspect_ratio=aerr_w / aerr_b if aerr_b else None)
-
-    iou_w = _mean_of(winner, "iou_ink")
-    iou_b = _mean_of(vb, "iou_ink")
-    margin_ok = iou_w is not None and iou_b is not None and iou_w >= iou_b + 0.02
-    det["iou_margin"] = (None if (iou_w is None or iou_b is None) else iou_w - iou_b)
-
-    # ---- V_C cross-check (conditional arm) ------------------------------
-    vc = arms.get("V_C")
-    if vc is not None and vc.score:
+    # ---- V_C cross-check (conditional arm; still an ABORT condition) -----
+    vc, vb = arms.get("V_C"), arms.get("V_B")
+    if vc is not None and vc.score and vb is not None and vb.score:
         diff = _vc_differs_from_vb(vc, vb)
-        iou_c = _mean_of(vc, "iou_ink")
-        det["v_c"] = {"iou_ink": iou_c, "tier1_pass": not tier1_failures(vc),
+        det["v_c"] = {"iou_ink": _mean_of(vc, "iou_ink"),
+                      "tier1_pass": not tier1_failures(vc),
                       "differs_from_vb": diff}
         if diff:
             return verdict("ABORT_CONVERTER",
                            ["V_C != V_B (%s) -> our TEXT conversion is wrong; "
                             "fix N3, do not ship" % diff],
-                           False, winner=winner.variant, tier1_pass=True,
-                           tier2_measured=True)
-        if iou_c is not None and iou_w is not None and iou_w < iou_c - 0.01:
+                           False, winner=winner.variant, tier1_pass=True)
+
+    # ---- the paired comparisons -----------------------------------------
+    primary = {a.variant: paired_compare(winner, a, PRIMARY_METRIC) for a in pool}
+    guard = {a.variant: paired_compare(winner, a, GUARD_METRIC) for a in pool}
+    best = _best_baseline(pool, primary)
+    det["baseline_best"] = best.variant
+    det["paired_primary"] = primary
+    det["paired_aspect_guard"] = guard
+    det["margins_vs_each_baseline"] = {
+        v: (None if c["mean_paired_delta"] is None else
+            round(c["mean_paired_delta"], 6)) for v, c in primary.items()}
+    if len(pool) > 1:
+        det["note_baselines"] = (
+            "the rule blocks on the BEST baseline (%s), not on V_B by name; "
+            "every pairwise margin is in margins_vs_each_baseline"
+            % best.variant)
+
+    # the V_C clause of §6.3, now expressed on the paired delta
+    if vc is not None and vc.variant in primary and vc.variant != best.variant:
+        vc_delta = primary[vc.variant]["mean_paired_delta"]
+        if vc_delta is not None and vc_delta < -0.01:
             return verdict("ABORT_CONVERTER",
-                           ["(V_C ran) iou_ink(V_A*) %s < iou_ink(V_C) %s - 0.01 "
-                            "-> our mmproj/metadata conversion is worse than "
-                            "the same text model on the reference mmproj; fix "
-                            "N3" % (_fmt(iou_w), _fmt(iou_c))],
+                           ["paired iou_ink(%s) - paired iou_ink(V_C) = %s < "
+                            "-0.01 -> our mmproj/metadata conversion is worse "
+                            "than the same text model on the reference mmproj; "
+                            "fix N3" % (winner.variant, _fmt(vc_delta))],
                            False, winner=winner.variant, tier1_pass=True,
                            tier2_measured=True)
 
-    paper = ((iou_w is not None and iou_b is not None and iou_w - iou_b >= 0.05)
-             or (aerr_b and aerr_w is not None and aerr_b >= 3.0 * aerr_w))
-    if margin_ok:
-        return verdict("SHIP_LOCAL",
-                       ["all Tier-1 conditions hold for %s; mean iou_ink %s >= "
-                        "mean iou_ink(V_B) %s + 0.02"
-                        % (winner.variant, _fmt(iou_w), _fmt(iou_b))],
-                       True, winner=winner.variant, tier1_pass=True,
-                       tier2_measured=True, paper_promotion=bool(paper))
-    return verdict("FALLBACK_REF",
-                   ["Tier-1 passed and aspect_err_ink %s <= V_B %s, but the "
-                    "Tier-2 margin failed: mean iou_ink %s < mean iou_ink(V_B) "
-                    "%s + 0.02. FALLBACK_REF IS A LEGITIMATE PASSING OUTCOME "
-                    "(plan §6.3/§7 step 11): delete N1 from the build, pin the "
-                    "`ref` channel in N5/N6, document why."
-                    % (_fmt(aerr_w), _fmt(aerr_b), _fmt(iou_w), _fmt(iou_b))],
-                   True, winner=winner.variant, tier1_pass=True,
-                   tier2_measured=True, paper_promotion=bool(paper))
+    best_cmp = primary[best.variant]
+    best_guard = guard[best.variant]
+    if best_cmp["n_paired"] and winner.n_repeats() > 1:
+        power = "paired: %d repeats x %d images (median per image, " \
+                "bootstrap over images)" % (max([winner.n_repeats(),
+                                                 best.n_repeats()]),
+                                            best_cmp["n_paired"])
+    det["statistical_power"] = power
 
+    # ---- no paired Tier-2 metric at all -> Tier-1-only tie ---------------
+    if best_cmp["mean_paired_delta"] is None:
+        a_w = _mean(list(per_image_median(winner, GUARD_METRIC).values()))
+        a_b = _mean(list(per_image_median(best, GUARD_METRIC).values()))
+        ship_ok = a_w is not None and a_b not in (None, 0) and a_w <= 0.5 * a_b
+        reasons = [
+            "no image is paired (Tier-1 clean in both arms AND %s measured in "
+            "both): %s -> Tier-2 unmeasured, verdict TIE_TIER1_ONLY"
+            % (PRIMARY_METRIC,
+               "; ".join("%s: %s" % (e["image"], e["reason"])
+                         for e in best_cmp["rows_excluded"][:6]) or "no rows"),
+            "ship iff median aspect_err_ink(%s)=%s <= 0.5 x %s's %s -> %s"
+            % (winner.variant, _fmt(a_w), best.variant, _fmt(a_b),
+               "SHIP on Tier-1 evidence" if ship_ok else "do NOT ship on Tier-1 alone"),
+        ]
+        return verdict("TIE_TIER1_ONLY", reasons, bool(ship_ok),
+                       winner=winner.variant, tier1_pass=True,
+                       tier2_measured=False, statistical_power=power)
 
+    # ---- the aspect GUARD (blocking, paired, clean rows only) -----------
+    if best_guard["mean_paired_delta"] is None:
+        return verdict("ABORT_CONVERTER",
+                       ["%s: aspect_err_ink cannot be paired against %s (no "
+                        "image is Tier-1 clean with an aspect_err in both "
+                        "arms) — the guard cannot be evaluated"
+                        % (winner.variant, best.variant)],
+                       False, winner=winner.variant, tier1_pass=True,
+                       tier2_measured=True)
+    if best_guard["mean_paired_delta"] > 0:
+        return verdict("ABORT_CONVERTER",
+                       ["paired median aspect_err_ink(%s) - %s = %s over %d "
+                        "Tier-1-clean images: the shipping arm lays out its "
+                        "content WORSE than the best baseline it is measured "
+                        "against" % (winner.variant, best.variant,
+                                      _fmt(best_guard["mean_paired_delta"]),
+                                      best_guard["n_paired"]),
+                        "excluded from the pairing: %s"
+                        % "; ".join("%s[%s]: %s" % (e["image"], e["arm"], e["reason"])
+                                    for e in best_guard["rows_excluded"]) or "none"],
+                       False, winner=winner.variant, tier1_pass=True,
+                       tier2_measured=True, statistical_power=power)
+
+    # ---- the paired primary test ----------------------------------------
+    mean_delta = best_cmp["mean_paired_delta"]
+    p = best_cmp["bootstrap_p_one_sided"]
+    reasons: List[str] = []
+    ok_sign = mean_delta is not None and mean_delta > 0
+    ok_margin = mean_delta is not None and mean_delta >= float(min_margin)
+    ok_p = p is not None and p < float(p_threshold)
+    reasons.append(
+        "paired %s: mean delta %s (wins %d/%d images, bootstrap one-sided "
+        "p=%s, 95%% CI %s) vs the best baseline %s; needs > 0, >= %s and p < %s"
+        % (PRIMARY_METRIC, _fmt(mean_delta), best_cmp["wins"],
+           best_cmp["n_paired"], _fmt(p), best_cmp["bootstrap_ci95"],
+           best.variant, _fmt(float(min_margin)), _fmt(float(p_threshold))))
+    reasons.append(
+        "noise quant (within-arm repeat swing of %s): worst %s = %s, worst "
+        "%s = %s — a per-image delta inside that band is not evidence"
+        % (PRIMARY_METRIC, winner.variant,
+           _fmt(best_cmp["noise_quant"]["shipping"]["worst_within_arm_repeat_spread"]),
+           best.variant,
+           _fmt(best_cmp["noise_quant"]["baseline"]["worst_within_arm_repeat_spread"])))
+    if best_cmp["rows_excluded"]:
+        reasons.append("excluded from the pairing: %s"
+                       % "; ".join("%s[%s]: %s" % (e["image"], e["arm"], e["reason"])
+                                   for e in best_cmp["rows_excluded"]))
+
+    paper = ((mean_delta is not None and mean_delta >= 0.05)
+             or (best_guard["mean_paired_delta"] is not None
+                 and _mean(list(per_image_median(best, GUARD_METRIC).values()))
+                 and _mean(list(per_image_median(winner, GUARD_METRIC).values()))
+                 and _mean(list(per_image_median(best, GUARD_METRIC).values()))
+                 >= 3.0 * _mean(list(per_image_median(winner, GUARD_METRIC).values()))))
+
+    if ok_sign and ok_p and ok_margin:
+        if winner.n_repeats() <= 1:
+            reasons.append(
+                "NOT SHIPPED ON ONE SAMPLE PER IMAGE: %s. The margin cleared "
+                "the bar, but a single trace per image cannot separate a "
+                "conversion win from the measured 0.006-0.46 repeat swing. "
+                "Re-run with --repeats >= 2 (default %d)."
+                % (SINGLE_SAMPLE_POWER, DEFAULT_REPEATS))
+            return verdict("FALLBACK_REF", reasons, True,
+                           winner=winner.variant, tier1_pass=True,
+                           tier2_measured=True, paper_promotion=bool(paper),
+                           statistical_power=power)
+        reasons.append("all Tier-1 conditions hold for %s on every repeat; the "
+                       "paired bootstrap clears the margin against the best "
+                       "baseline actually run (%s)" % (winner.variant, best.variant))
+        return verdict("SHIP_LOCAL", reasons, True,
+                       winner=winner.variant, tier1_pass=True,
+                       tier2_measured=True, paper_promotion=bool(paper),
+                       statistical_power=power)
+    reasons.append(
+        "Tier-1 passed and the aspect guard held, but the paired %s test did "
+        "not: %s. FALLBACK_REF IS A LEGITIMATE PASSING OUTCOME (plan §6.3/"
+        "§7 step 11): delete N1 from the build, pin the `ref` channel in "
+        "N5/N6, document why."
+        % (PRIMARY_METRIC,
+           "the shipping arm is not better" if not ok_sign else
+           ("the margin is below --min-margin %s" % _fmt(float(min_margin))
+            if not ok_margin else
+            "the bootstrap over %d images does not clear p < %s (p=%s): more "
+            "IMAGES, not more repeats" % (best_cmp["n_paired"],
+                                           _fmt(float(p_threshold)), _fmt(p)))))
+    return verdict("FALLBACK_REF", reasons, True,
+                   winner=winner.variant, tier1_pass=True, tier2_measured=True,
+                   paper_promotion=bool(paper), statistical_power=power)
 # ------------------------------------------------------------- drafter ----
 
 #: plan §6.2 setting name (--drafter) -> the --spec-type value the pinned
@@ -1855,7 +2284,7 @@ class Gate:
             if arm.variant not in VARIANTS or not arm.score:
                 continue
             keep = {n: r for n, r in arm.score.items()
-                    if any(c.name == n for c in self.images)}
+                    if any(c.name == row_parts(n)[0] for c in self.images)}
             arm.score = keep
             # re-point at the paths THIS host resolves (the JSON stores them in
             # ${VAR} notation, so a resumed arm is rebuilt from VARIANTS)
@@ -1869,12 +2298,16 @@ class Gate:
             arm.port = fresh.port
             self.arms[arm.variant] = arm
         self.notes.append("--resume: kept %s from %s"
-                          % (", ".join(sorted("%s(%d images)"
-                                              % (v, len(a.score))
+                          % (", ".join(sorted("%s(%d rows / %d images)"
+                                              % (v, len(a.score), len(a.images()))
                                               for v, a in self.arms.items())) or "nothing",
                              display(path)))
 
     # -- records ----------------------------------------------------------
+    def repeats(self) -> int:
+        """--repeats (1 when the flag is absent, e.g. in a resumed run)."""
+        return max(1, int(getattr(self.args, "repeats", 1) or 1))
+
     def means(self) -> Dict[str, Any]:
         return {v: self.arms[v].means() for v in sorted(self.arms)}
 
@@ -1885,9 +2318,11 @@ class Gate:
         return ("WORKSPACE_DIR=<workspace> MODCHIP_SVG_DIST=<dist> "
                 "python3 scripts/bench_unlimited_svg.py --variants %s "
                 "--corpus %s --max-tokens %d --image-deadline %g --mode %s "
-                "--temp %g"
+                "--temp %g --repeats %d --min-margin %g%s"
                 % (",".join(self.variants), display(a.corpus), a.max_tokens,
-                   a.image_deadline, a.mode, a.temp))
+                   a.image_deadline, a.mode, a.temp, self.repeats(),
+                   float(getattr(a, "min_margin", DEFAULT_MIN_MARGIN)),
+                   " --baseline %s" % a.baseline if getattr(a, "baseline", "") else ""))
 
     def record(self) -> Dict[str, Any]:
         shipping = self.arms.get("V_A") or self.arms.get("V_A2")
@@ -1927,6 +2362,14 @@ class Gate:
                 "image_deadline_s": self.args.image_deadline,
                 "mode": self.args.mode,
                 "temp": self.args.temp,
+                "repeats": self.repeats(),
+                "repeats_note": "one FRESH server session per (arm, repeat): a "
+                                "second request inside a live session is a "
+                                "prefix-cache hit and measures nothing",
+                "baseline": getattr(self.args, "baseline", "") or
+                            "<best non-shipping arm actually run>",
+                "min_margin": float(getattr(self.args, "min_margin",
+                                             DEFAULT_MIN_MARGIN)),
                 "ctx_size": svg_helper.ctx_size(),
                 "image_tokens": svg_helper.IMAGE_TOKENS,
                 "timeout_note": "wall-clock per image is capped by "
@@ -2061,7 +2504,7 @@ def render_markdown(doc: Dict[str, Any]) -> str:
         add("")
         rows = []
         for im in a.get("images") or []:
-            rows.append([im.get("name"), im.get("temp"),
+            rows.append([im.get("name"), im.get("repeat"), im.get("temp"),
                          "yes" if im.get("valid_xml") else "**no**",
                          "**yes** (%s)" % im.get("truncated_by") if im.get("truncated") else "no",
                          im.get("n_image_elems"),
@@ -2072,9 +2515,9 @@ def render_markdown(doc: Dict[str, Any]) -> str:
                          "**missing**" if im.get("timings_missing")
                          else im.get("prompt_eval_s"),
                          im.get("decode_tps")])
-        add(_md_table(["image", "temp", "valid_xml", "truncated", "n_image_elems",
-                       "aspect_err_ink", "paths", "tokens", "wall s",
-                       "prompt s", "decode t/s"], rows))
+        add(_md_table(["image", "r", "temp", "valid_xml", "truncated",
+                       "n_image_elems", "aspect_err_ink", "paths", "tokens",
+                       "wall s", "prompt s", "decode t/s"], rows))
         err = [im for im in a.get("images") or [] if im.get("error")]
         for im in err:
             add("- `%s` ERROR: %s" % (im.get("name"), im.get("error")))
@@ -2128,9 +2571,54 @@ def render_markdown(doc: Dict[str, Any]) -> str:
     add("")
     add("> %s" % str(dec.get("rule", SHIP_RULE)).replace("\n", " "))
     add("")
+    add("- statistical power: **%s**" % (dec.get("statistical_power") or "n/a"))
     for r in dec.get("reasons") or []:
         add("- %s" % r)
     add("")
+    detail = dec.get("detail") or {}
+    paired = detail.get("paired_primary") or {}
+    if paired:
+        add("### 6.1 Paired %s (per-image median over repeats, Tier-1-clean "
+            "images only)" % PRIMARY_METRIC)
+        add("")
+        rows = []
+        for name, cmp_ in sorted(paired.items()):
+            rows.append([cmp_.get("baseline"), cmp_.get("n_paired"),
+                         _fmt(cmp_.get("mean_paired_delta")),
+                         "%s/%s" % (cmp_.get("wins"), cmp_.get("n_paired")),
+                         _fmt(cmp_.get("bootstrap_p_one_sided")),
+                         cmp_.get("bootstrap_ci95"),
+                         _fmt(cmp_.get("noise_worst_of_pair"))])
+        add(_md_table(["vs baseline", "images paired", "mean paired delta",
+                       "wins", "bootstrap p (1-sided)", "95% CI",
+                       "worst repeat swing"], rows))
+        add("")
+        add("- baseline the rule blocked on: `%s` (the best non-shipping arm "
+            "actually run); margins vs each: %s"
+            % (detail.get("baseline_best"),
+               ", ".join("%s %s" % (k, _fmt(v)) for k, v in
+                         sorted((detail.get("margins_vs_each_baseline") or {}).items()))))
+        for name, cmp_ in sorted(paired.items()):
+            if not cmp_.get("images_paired"):
+                continue
+            add("  - `%s`: %s" % (name, ", ".join(
+                "%s %s" % (img, _fmt(d)) for img, d in
+                sorted((cmp_.get("per_image_median_delta") or {}).items()))))
+        excluded = [e for c in paired.values() for e in (c.get("rows_excluded") or [])]
+        if excluded:
+            add("  - excluded from the pairing: %s"
+                % "; ".join("%s[%s]: %s" % (e.get("image"), e.get("arm"),
+                                            e.get("reason")) for e in excluded))
+    guard = detail.get("paired_aspect_guard") or {}
+    if guard:
+        add("### 6.2 %s guard (blocking, paired, clean rows only)" % GUARD_METRIC)
+        add("")
+        rows = [[c.get("baseline"), c.get("n_paired"), _fmt(c.get("mean_paired_delta")),
+                 "worse (blocks)" if (c.get("mean_paired_delta") or 0) > 0 else "ok"]
+                for _n, c in sorted(guard.items())]
+        add(_md_table(["vs baseline", "images paired", "mean paired delta",
+                       "guard"], rows))
+        add("")
     add("- paper promotion (M9): `%s`" % dec.get("paper_promotion"))
     if dec.get("detail"):
         add("- detail: `%s`" % json.dumps(dec.get("detail"), sort_keys=True))
@@ -2225,6 +2713,33 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--renderer", default="auto",
                     help="auto | none | cairosvg | rsvg-convert | svglib")
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--repeats", type=int, default=DEFAULT_REPEATS,
+                    help="trace every corpus image N times, ONE FRESH SERVER "
+                         "SESSION PER REPEAT (a second request inside a live "
+                         "session is a prefix-cache hit: measured prompt eval "
+                         "21.0 s -> 0.02 s). The §6.3 rule takes the per-image "
+                         "MEDIAN over the repeats and compares PAIRED. At 1 "
+                         "the verdict says %r instead of pretending to decide."
+                         % SINGLE_SAMPLE_POWER)
+    ap.add_argument("--baseline", default="",
+                    help="comma list of arms the shipping arm is measured "
+                         "against (e.g. V_B,V_U,V_UM). Default: every "
+                         "NON-SHIPPING arm actually run; the rule then blocks "
+                         "on the BEST of them, not on the literal V_B. Every "
+                         "pairwise margin is reported either way.")
+    ap.add_argument("--min-margin", type=float, default=DEFAULT_MIN_MARGIN,
+                    help="minimum mean PAIRED %s advantage the shipping arm "
+                         "needs on the Tier-1-clean images (default %s)"
+                         % (PRIMARY_METRIC, DEFAULT_MIN_MARGIN))
+    ap.add_argument("--rescore", default="",
+                    help="comma list of stored run JSONs to re-score through "
+                         "decide() WITHOUT starting a server (rows come from "
+                         "arms[].images or a flat per_generation[] list); "
+                         "combine with --rescore-svg to re-measure the stored "
+                         "SVGs from disk instead of trusting the stored rows")
+    ap.add_argument("--rescore-svg", default="",
+                    help="root of stored SVGs for --rescore: <root>/[r<N>|h2h_r<N>]/"
+                         "<VARIANT>/svg/<image>.svg")
     ap.add_argument("--drafter", default="",
                     help="e.g. none,ngram-map — V_A settings, INFORMATION ONLY "
                          "(decision 15); traces one corpus image per setting "
@@ -2249,26 +2764,189 @@ def record_fairness(gate: "Gate") -> None:
             if a.score and any(r.prepared_sha256 for r in a.score.values())}
     if len(have) < 2:
         return
-    names = set.intersection(*[set(a.score) for a in have.values()])
+    names = set.intersection(*[set(a.images()) for a in have.values()])
     all_ok = True
     for name in sorted(names):
-        digests = {v: have[v].score[name].prepared_sha256 for v in sorted(have)}
-        uniq = sorted({d for d in digests.values() if d})
+        # one digest per (arm, image): every repeat of one image prepares the
+        # same bytes, so a per-arm SET of digests is the honest check
+        per_arm = {v: sorted({r.prepared_sha256 for r in have[v].rows_for(name)
+                              if r.prepared_sha256}) for v in sorted(have)}
+        uniq = sorted({d for lst in per_arm.values() for d in lst})
+        shown = {v: (",".join(d[:12] for d in lst) or "n/a")
+                 for v, lst in per_arm.items()}
         if len(uniq) > 1:
             all_ok = False
             gate.notes.append("FAIRNESS VIOLATION [%s]: prepared 2048-px raster "
-                              "differs across arms: %s" % (name, digests))
-            _log("[!] fairness: %s differs: %s" % (name, digests))
+                              "differs across arms: %s" % (name, shown))
+            _log("[!] fairness: %s differs: %s" % (name, shown))
         elif uniq:
             gate.notes.append("fairness [%s]: prepared raster sha256 %s is the "
                               "same for %s" % (name, uniq[0],
-                                               ", ".join(sorted(digests))))
+                                               ", ".join(sorted(per_arm))))
             _log("fairness [%s]: %s == across %s"
-                 % (name, uniq[0][:16] + "...", ", ".join(sorted(digests))))
+                 % (name, uniq[0][:16] + "...", ", ".join(sorted(per_arm))))
     if all_ok:
         gate.notes.append("fairness: ALL arms sent byte-identical prepared "
                          "rasters for every shared corpus image (V_A vs V_U "
                          "explicitly checked)")
+
+
+def arms_from_rows(rows: List[Dict[str, Any]],
+                   provenance: Optional[Dict[str, Any]] = None) -> Dict[str, Arm]:
+    """Rebuild `{variant: Arm}` from STORED row records — no server, no
+    generation. Used by `--rescore`, which exists so a rule change can be
+    audited against data already on disk (the honest way to A/B a verdict).
+
+    `provenance` is the run JSON's per-arm provenance block (image_size /
+    tiles / log_lines): the §6.5 log check is the arm's OWN evidence, so a
+    re-score keeps asserting it from the recorded log lines rather than
+    trusting the arm's name."""
+    arms: Dict[str, Arm] = {}
+    for rec in rows:
+        variant = str(rec.get("arm") or rec.get("variant") or "")
+        if not variant:
+            continue
+        arm = arms.get(variant)
+        if arm is None:
+            arm = Arm()
+            arm.variant = variant
+            spec = VARIANTS.get(variant) or {}
+            arm.shipping = bool(spec.get("shipping", variant in SHIPPING_VARIANTS))
+            arm.expect_2048 = bool(spec.get("expect_2048",
+                                            variant in SHIPPING_VARIANTS))
+            arms[variant] = arm
+        prov = (provenance or {}).get(variant) or {}
+        if prov.get("image_size") is not None and arm.image is None:
+            arm.image = prov.get("image_size")
+            arm.tiles = prov.get("tiles")
+            arm.provenance_lines = list(prov.get("log_lines") or [])
+            arm.manifest_check = str(prov.get("manifest_check") or "stored")
+        ir = ImageRun.from_record(rec)
+        if not ir.repeat:
+            ir.repeat = int(rec.get("repeat") or 1)
+        if "timings_missing" not in rec:
+            # a pre-fix row: the log-cursor race wrote 0.0 for a timing that
+            # was never read. Recover the flag instead of trusting the zero.
+            ir.timings_missing = (float(rec.get("prompt_eval_s") or 0.0) == 0.0
+                                  and int(rec.get("prompt_tokens") or 0) == 0)
+        arm.score[row_key(ir.name, ir.repeat)] = ir
+        arm.complete = True
+    for arm in arms.values():
+        if arm.image is None and arm.expect_2048:
+            # no recorded provenance to re-score against: the §6.5 check then
+            # has nothing to assert, which tier1_failures() reports.
+            pass
+    return arms
+
+
+def _stored_svg_path(root: str, variant: str, name: str, repeat: int) -> str:
+    """Where a stored SVG lives for a given (variant, repeat). Covers the
+    published layout (`<bench>/<V>/svg`), the `--repeats` layout
+    (`<bench>/r<N>/<V>/svg`) and the head-to-head dirs (`<bench>/h2h_r<N>/<V>/svg`)."""
+    roots = [os.path.join(root, "r%d" % repeat, variant, "svg"),
+             os.path.join(root, "h2h_r%d" % repeat, variant, "svg"),
+             os.path.join(root, variant, "svg") if repeat <= 1 else "",
+             root]
+    for d in roots:
+        if not d:
+            continue
+        for cand in (os.path.join(d, "%s.svg" % name),
+                     os.path.join(d, "%s_r%d.svg" % (name, repeat))):
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
+def rescore_metrics(arms: Dict[str, Arm], images: List[CorpusImage],
+                    svg_root: str, log: Callable[[str], None] = _log,
+                    renderer: str = "auto") -> Dict[str, Any]:
+    """Re-measure the STORED SVGs (Tier-1 + Tier-2) so a verdict is computed
+    from the artefacts, not from somebody's transcription of them."""
+    src = {c.name: c.path for c in images}
+    done, missing, no_source = 0, 0, 0
+    for arm in arms.values():
+        for row in arm.all_rows():
+            path = _stored_svg_path(svg_root, arm.variant, row.name, row.repeat)
+            if not path:
+                missing += 1
+                continue
+            if row.name not in src:
+                no_source += 1
+                continue
+            sc = svg_fidelity.score(src[row.name], path, renderer=renderer,
+                                    gen_tokens=row.gen_tokens, wall_s=row.wall_s)
+            row.valid_xml = bool(sc.valid_xml)
+            row.has_close_tag = bool(sc.has_close)
+            row.n_image_elems = int(sc.n_image_elems)
+            row.n_paths = int(sc.n_paths)
+            row.aspect_err_ink = sc.aspect_err_ink
+            row.iou_ink = sc.iou_ink
+            row.mae_luma = sc.mae_luma
+            row.renderer = sc.renderer
+            row.truncated = row.truncated or (not sc.has_close)
+            done += 1
+    summary = {"svg_root": display(svg_root), "rows_re_measured": done,
+               "rows_svg_missing": missing, "rows_source_missing": no_source}
+    log("re-scored %d row(s) from stored SVGs (%s); %d had no stored SVG and "
+        "kept their stored metrics"
+        % (done, display(svg_root), missing))
+    return summary
+
+
+def rescore_main(args: argparse.Namespace, images: List[CorpusImage],
+                 log: Callable[[str], None] = _log) -> int:
+    """`--rescore`: rebuild the arms from stored JSON(s) and run decide()."""
+    rows: List[Dict[str, Any]] = []
+    provenance: Dict[str, Any] = {}
+    for path in [p.strip() for p in (args.rescore or "").split(",") if p.strip()]:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        for variant, prov in (doc.get("provenance") or {}).items():
+            if isinstance(prov, dict):
+                provenance.setdefault(variant, prov)
+        for rec in doc.get("per_generation") or []:
+            rows.append(dict(rec, arm=rec.get("arm") or rec.get("variant")))
+        for armrec in (doc.get("arms") if isinstance(doc.get("arms"), list) else []):
+            variant = str(armrec.get("variant") or "")
+            provenance.setdefault(variant, {
+                "image_size": armrec.get("image_size"),
+                "tiles": armrec.get("tiles"),
+                "log_lines": (armrec.get("provenance") or {}).get("log_lines"),
+                "manifest_check": armrec.get("manifest_check")})
+            for rec in armrec.get("images") or []:
+                rows.append(dict(rec, arm=variant))
+        log("%s: %d row(s) read" % (display(path), len(rows)))
+    if not rows:
+        _log("--rescore: no rows found in %s" % args.rescore)
+        return 2
+    arms = arms_from_rows(rows, provenance)
+    log("arms: %s" % ", ".join("%s(%d rows, %d images, %d repeats)"
+                               % (v, len(a.score), len(a.images()), a.n_repeats())
+                               for v, a in sorted(arms.items())))
+    summary = None
+    if args.rescore_svg:
+        summary = rescore_metrics(arms, images, args.rescore_svg,
+                                  renderer=args.renderer)
+    decision = decide(arms, baseline=args.baseline,
+                      min_margin=args.min_margin)
+    out = {"generated_by": GENERATED_BY + " (--rescore)",
+           "inputs": [display(p.strip()) for p in
+                      (args.rescore or "").split(",") if p.strip()],
+           "re_scored_from_svg": summary,
+           "arms": {v: a.means() for v, a in sorted(arms.items())},
+           "decision": decision.to_record()}
+    text = json.dumps(out, indent=2, sort_keys=False)
+    if args.out:
+        _write_json(out, args.out)
+        log("json: %s" % display(args.out))
+    else:
+        print(text)
+    _log("VERDICT: %s (exit %d, winner=%s) — %s"
+         % (decision.verdict, decision.exit_code, decision.winner or "-",
+            decision.statistical_power or "n/a"))
+    for r in decision.reasons:
+        _log("  - %s" % r)
+    return int(decision.exit_code)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2300,6 +2978,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         renderer_name = "none"
     _log("corpus: %s (%s); renderer: %s"
          % (", ".join(c.name for c in images), display(corpus_dir), renderer_name))
+    args.corpus = corpus_dir
+
+    if args.rescore:
+        # --rescore never starts a server: it re-runs the RULE over rows that
+        # already exist (optionally re-measuring the stored SVGs on disk).
+        return rescore_main(args, images)
 
     gate = Gate(args, files, images, renderer_name, variants)
     args.corpus = corpus_dir
@@ -2319,19 +3003,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     unconditional = [v for v in variants if not VARIANTS[v]["conditional"]]
-    for v in unconditional:
-        arm = gate.arms.get(v)
-        if arm is None:
-            arm = make_arm(v, files, temp)
-            gate.arms[v] = arm
-        if arm.complete and all(c.name in arm.score for c in images):
-            _log("%s: complete already (--resume) — skipped" % v)
-            arm.complete = True
-            continue
-        run_arm(arm, images, gate=gate, max_tokens=args.max_tokens,
-                deadline_s=args.image_deadline, renderer=args.renderer,
-                mode=args.mode, seed=args.seed, wait_s=args.wait_ready)
-        gate.save()
+    for repeat in range(1, args.repeats + 1):
+        # ONE fresh server session per (arm, repeat): run_arm() starts and
+        # stops the server itself, so a repeat can never be a prefix-cache hit
+        # on the previous one's prompt.
+        for v in unconditional:
+            arm = gate.arms.get(v)
+            if arm is None:
+                arm = make_arm(v, files, temp, repeat=repeat)
+                gate.arms[v] = arm
+            if arm_complete(arm, images, repeat):
+                _log("%s: rows for repeats 1..%d already measured (--resume) — "
+                     "skipped" % (v, repeat))
+                arm.complete = arm_complete(arm, images, args.repeats)
+                continue
+            run_arm(arm, images, gate=gate, max_tokens=args.max_tokens,
+                    deadline_s=args.image_deadline, renderer=args.renderer,
+                    mode=args.mode, seed=args.seed, wait_s=args.wait_ready,
+                    repeat=repeat)
+            gate.save()
 
     record_fairness(gate)
     gate.save()
@@ -2339,15 +3029,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     # V_C is conditional (§6.2/O4): run it only when the verdict without it
     # would be FALLBACK_REF or ABORT_CONVERTER.
     if "V_C" in variants:
-        provisional = decide(gate.arms)
+        provisional = decide(gate.arms, baseline=args.baseline,
+                             min_margin=args.min_margin)
         if provisional.verdict in ("FALLBACK_REF", "ABORT_CONVERTER"):
             _log("V_C: provisional verdict %s -> running the diagnostic arm"
                  % provisional.verdict)
             arm = gate.arms.get("V_C") or make_arm("V_C", files, temp)
             gate.arms["V_C"] = arm
-            run_arm(arm, images, gate=gate, max_tokens=args.max_tokens,
-                    deadline_s=args.image_deadline, renderer=args.renderer,
-                    mode=args.mode, seed=args.seed, wait_s=args.wait_ready)
+            for repeat in range(1, args.repeats + 1):
+                if arm_complete(arm, images, repeat):
+                    continue
+                run_arm(arm, images, gate=gate, max_tokens=args.max_tokens,
+                        deadline_s=args.image_deadline, renderer=args.renderer,
+                        mode=args.mode, seed=args.seed, wait_s=args.wait_ready,
+                        repeat=repeat)
         else:
             arm = gate.arms.setdefault("V_C", make_arm("V_C", files, temp))
             arm.skipped = ("not required by §6.3 (verdict without it is %s)"
@@ -2355,14 +3050,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             _log("V_C: %s" % arm.skipped)
 
     gate.drafter = drafter_probe(args.drafter, gate)
-    decision = decide(gate.arms)
+    decision = decide(gate.arms, baseline=args.baseline,
+                      min_margin=args.min_margin)
     gate.decision = decision
     gate.save()
 
     _log("=" * 64)
-    _log("VERDICT: %s (exit %d, passed=%s, winner=%s)"
+    _log("VERDICT: %s (exit %d, passed=%s, winner=%s) — %s"
          % (decision.verdict, decision.exit_code, decision.passed,
-            decision.winner or "-"))
+            decision.winner or "-", decision.statistical_power or "n/a"))
     for r in decision.reasons:
         _log("  - %s" % r)
     _log("json: %s" % display(args.out))

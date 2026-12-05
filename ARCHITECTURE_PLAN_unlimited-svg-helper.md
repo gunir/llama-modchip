@@ -242,6 +242,18 @@ Rejected: a home-grown `PIL.ImageDraw` SVG rasterizer (bezier flattening, arc→
 
 `icon_ring` (donut + 12 radial ticks → exact radii, stroke width) · `wordmark` (48 px sans word → text-as-paths, thin strokes) · `geometric_logo` (nested triangles + 3 arcs → bezier fidelity, fill rules) · `barchart` (6 bars, axis, 2 series → the vendor's "exact spatial coordinates" claim) · `nested_shapes` (30 shapes, 5 colours, overlaps → z-order) · `pixelated_icon` (64² upscaled 8× nearest + dither → small-input efficiency). `--corpus DIR` adds real photos without code changes.
 
+> **ANNOTATION (measured).** Six images is six observations: the image-level
+> bootstrap CI for our `iou_ink` advantage vs upstream's quant-matched Q8 was
+> **[−0.05, +0.38]**, i.e. unresolved, and no number of repeats can narrow it
+> (a per-image median already averages the repeat swing — see §6.3a). The
+> corpus is therefore **14 images**: the six above (bytes FROZEN — their sha256
+> is published in `benchmarks/results/unlimited_svg_preproc_gate_v1.json` and a
+> test re-derives them) plus `pixel_icon_16/32/64` (flat-colour pixel art with a
+> KNOWN block edge, the class the resample-policy probe kept asking about),
+> `wordmark_large` / `wordmark_small` (is `wordmark`'s ~0.31 iou and 0.76
+> aspect_err a scale artefact or a corpus artefact?), `barchart_dense` (12 bars),
+> `thin_strokes` (1–2 px curves) and `document_layout` (text + rule + shape).
+
 ### 6.2 Arms
 
 | Arm | Weights | Binary | Vision path | Purpose |
@@ -262,6 +274,45 @@ Ship **V_A** (or **V_A2**, whichever wins) iff, across the corpus:
 - Fails only the Tier-2 margin → **`FALLBACK_REF`** (exit 10): delete N1 from the build, pin the `ref` channel in N5/N6, document why. This is a **legitimate passing outcome**, which is what Q1b.4 asked for.
 - Tier-1 failure, or the log check shows `tiles != 0`, or V_C ≠ V_B → **`ABORT_CONVERTER`** (exit 20): our conversion/patch is wrong; fix N3/N1, do not ship.
 - Paper promotion (M9) triggers only if `iou_ink` margin ≥ 0.05 **or** `aspect_err_ink` improves ≥ 3×.
+
+#### 6.3a ANNOTATION (measured after the rule above ran twice and disagreed)
+
+> **This annotates §6.3, it does not rewrite its history.** The text above is what
+> `decide()` implemented for the published gate, and `benchmarks/results/unlimited_svg_preproc_gate_v1.json`
+> was decided by it. It is superseded in the code by the paired rule below,
+> because of three measurements made on this host:
+>
+> 1. **A single sample is not evidence.** Same binary, same image, same server
+>    session, `--temp 0`: `iou_ink` for one image swings up to **0.46** (0.8818,
+>    then 0.4422); across three fresh sessions the within-arm repeat swing is
+>    0.006–0.304 per image (`benchmarks/results/unlimited_svg_upstream_vs_local_v2.json`
+>    → `noise_quant`). A rule that compares MEANS of single samples therefore
+>    compares noise, and did: the published run said `SHIP_LOCAL`, a re-run of
+>    the identical command said `ABORT_CONVERTER`.
+> 2. **A mean over 6 images is not resolvable.** The image-level bootstrap CI
+>    for our advantage vs upstream's quant-matched Q8 was **[−0.05, +0.38]** at
+>    6 images. More *repeats* cannot fix that (a per-image median already
+>    averages them out); more *images* can — hence the corpus expansion to 14.
+> 3. **`aspect_err_ink` compared across unpaired means is not a discriminator.**
+>    A malformed XML row (a truncated path set has a tiny content box) scores a
+>    *small* aspect error, so one bad document in the baseline can make the
+>    shipping arm look worse than it is. That is exactly the flip in (1).
+>
+> **The rule `decide()` implements now** (`--repeats`, `--baseline`, `--min-margin`):
+> trace every image N times, one **fresh server session per repeat** (a repeat
+> inside a live session is a prefix-cache hit: measured prompt eval 21.0 s →
+> 0.02 s); take the **per-image median**; compare the arms on the **paired
+> deltas over the images that are Tier-1 clean in both arms**; block on the
+> **best non-shipping arm actually run**, not on `V_B` by name; require
+> `mean(paired iou_ink delta) > 0` **and** a **one-sided bootstrap over images**
+> `p < 0.05` **and** `mean ≥ --min-margin` (0.02). `aspect_err_ink` stays
+> blocking, but as a paired guard on clean rows only, with the excluded rows
+> printed. Both arms' within-arm repeat swing (the noise quant) is reported next
+> to every delta, and `statistical_power` records what the run could resolve: at
+> `--repeats 1` it says `single-sample — not decisive` and the rule will not
+> ship on it. Tier-1, the §6.5 log check, `TIE_TIER1_ONLY`, `FALLBACK_REF` as a
+> legitimate passing outcome and the exit codes are unchanged; only Tier-1
+> metrics and the paired aspect guard may block (§5).
 
 ### 6.4 Token and latency budget (why `-c 32768`, not 16384)
 
