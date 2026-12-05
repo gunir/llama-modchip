@@ -234,7 +234,10 @@ SHIP_RULE = (
     "check reports image_size=2048 tiles=0 for the shipping arm's own log AND "
     "the PAIRED median aspect_err_ink is no worse than the baseline's (a "
     "blocking guard, computed on paired clean rows only so one arm's malformed "
-    "document cannot flip the other arm's verdict) AND mean(paired iou_ink "
+    "document cannot flip the other arm's verdict; a fallback-canvas box — a "
+    "text-only or image-only trace whose 'content box' is the canvas — is NOT "
+    "MEASURABLE, is excluded from the pairing, and its naive number is kept "
+    "out of the gate in aspect_err_unverified) AND mean(paired iou_ink "
     "delta of per-image medians) > 0 AND a one-sided bootstrap OVER IMAGES "
     "gives p < 0.05 AND that mean >= --min-margin (default 0.02). The baseline "
     "is the BEST non-shipping arm actually run (--baseline to name them), not "
@@ -553,6 +556,15 @@ class ImageRun:
     n_image_elems: int = 0
     n_paths: int = 0
     aspect_err_ink: Optional[float] = None
+    #: None aspect_err_ink has TWO causes and they must stay distinguishable:
+    #: genuinely unmeasurable boxes (degenerate, no PIL, no geometry) and the
+    #: fallback-canvas box of a text-only/image-only trace, whose naive number
+    #: is kept HERE for records (never paired, never gates — the box is the
+    #: canvas, so the naive value measures the source image, not the arm).
+    aspect_err_unverified: Optional[float] = None
+    #: content-box provenance from svg_toolkit.content_bbox_info():
+    #: geometry | backdrop-dropped | stroke-approx | fallback-canvas | none
+    bbox_source: str = ""
     # ---- Tier-2 (§5: reported, never blocks on its own) ------------------
     iou_ink: Optional[float] = None
     mae_luma: Optional[float] = None
@@ -591,6 +603,8 @@ class ImageRun:
             "n_image_elems": self.n_image_elems,
             "n_paths": self.n_paths,
             "aspect_err_ink": self.aspect_err_ink,
+            "aspect_err_unverified": self.aspect_err_unverified,
+            "bbox_source": self.bbox_source,
             "iou_ink": self.iou_ink,
             "mae_luma": self.mae_luma,
             "renderer": self.renderer,
@@ -770,6 +784,9 @@ class Arm:
             "truncated": sum(1 for r in runs if r.truncated),
             "n_image_elems": sum(int(r.n_image_elems or 0) for r in runs),
             "aspect_err_ink": _mean("aspect_err_ink"),
+            # records-only mean of the rows whose box was fallback-canvas;
+            # NOT part of the guard (those rows are not measurable)
+            "aspect_err_unverified": _mean("aspect_err_unverified"),
             "iou_ink": _mean("iou_ink"),
             "mae_luma": _mean("mae_luma"),
             "gen_tokens_total": sum(int(r.gen_tokens or 0) for r in runs),
@@ -1491,6 +1508,8 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
                     run.n_image_elems = int(sc.n_image_elems)
                     run.n_paths = int(sc.n_paths)
                     run.aspect_err_ink = sc.aspect_err_ink
+                    run.aspect_err_unverified = sc.aspect_err_unverified
+                    run.bbox_source = sc.bbox_source
                     run.iou_ink = sc.iou_ink
                     run.mae_luma = sc.mae_luma
                     run.renderer = sc.renderer
@@ -1541,6 +1560,12 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
 #: on Tier-1-clean rows only, so a malformed document in one arm can no longer
 #: make the other arm look right (or wrong) — that flip cost a SHIP_LOCAL /
 #: ABORT_CONVERTER disagreement between two runs of one command.
+#: A fallback-canvas box (text-only / image-only trace: the "content box" IS
+#: the canvas, so the naive number is identical in every arm and measures the
+#: source image) is NOT MEASURABLE: svg_fidelity reports aspect_err_ink None
+#: and paired_compare() drops the row with "no aspect_err_ink row", so the
+#: broken-instrument case neither helps nor hurts any arm. The naive value
+#: survives in the rows' aspect_err_unverified for records.
 PRIMARY_METRIC = "iou_ink"
 GUARD_METRIC = "aspect_err_ink"
 
@@ -1751,7 +1776,13 @@ def paired_compare(ship: Arm, base: Arm, key: str) -> Dict[str, Any]:
     def drop(name: str, arm_v: str, reason: str) -> None:
         excluded.append({"image": name, "arm": arm_v, "reason": reason})
 
-    for name in sorted(set(ship_med) | set(base_med)):
+    # iterate EVERY image either arm has a row for, not just the images that
+    # produced a median: an image whose metric is None in BOTH arms (e.g. the
+    # fallback-canvas rows of a text-only trace, which are reported as NOT
+    # MEASURABLE) must still show up in rows_excluded — a pairing that
+    # silently loses images is exactly how an instrument bug hides.
+    for name in sorted(set(ship.images()) | set(base.images())
+                       | set(ship_med) | set(base_med)):
         if name not in ship_med:
             drop(name, ship.variant, "no %s row" % key)
         elif name not in base_med:
@@ -2893,6 +2924,8 @@ def rescore_metrics(arms: Dict[str, Arm], images: List[CorpusImage],
             row.n_image_elems = int(sc.n_image_elems)
             row.n_paths = int(sc.n_paths)
             row.aspect_err_ink = sc.aspect_err_ink
+            row.aspect_err_unverified = sc.aspect_err_unverified
+            row.bbox_source = sc.bbox_source
             row.iou_ink = sc.iou_ink
             row.mae_luma = sc.mae_luma
             row.renderer = sc.renderer

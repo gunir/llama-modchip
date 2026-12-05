@@ -43,13 +43,29 @@ value is not**. Re-measure the value for your model.
 
 ## The metric betrays you
 
-- **A parser bug nearly lost a real gate.** `content_bbox` was wrong twice: the vendor
-  opens every document with a full-canvas background path (so the "content" box equalled
-  the canvas and every arm scored **identical to 15 digits**), and arcs were boxed by
-  their endpoints (so a circle drawn as two 180° arcs measured 20 px wide). Both made a
-  correct answer look wrong. When a metric contradicts your eyes, **fix the instrument
-  and re-run the gate**; do not explain the number away — and re-check that the
-  published record still matches after the fix.
+- **A parser bug nearly lost a real gate.** `content_bbox` was wrong **three** times.
+  (1) The vendor opens every document with a full-canvas background path (so the
+  "content" box equalled the canvas and every arm scored **identical to 15 digits**).
+  (2) Arcs were boxed by their endpoints (so a circle drawn as two 180° arcs measured
+  20 px wide). Both made a correct answer look wrong. (3) The *fix* to (1) opened (2)'s
+  sibling: after backdrops are dropped, a trace whose only content is `<text>` (or
+  `<image>`) has nothing left, and the "keep the backdrop rather than return None"
+  rule quietly re-included the canvas as the content box — so gate v2 scored
+  `wordmark` 0.7612 and `wordmark_small` 0.9004 **in every arm to 15 digits again**,
+  because `|1.0 − image aspect| / image aspect` does not contain the trace. The rule
+  that generalises: a box you *fall back to* is not a box you *measured* — carry the
+  provenance (`content_bbox_info().source`, `fallback-canvas`) and make the scorer
+  return **None** (not the naive number) for a fallback; keep the naive number in a
+  separate, clearly-named field (`aspect_err_unverified`) for records. Re-scored gate
+  v2 with the fix (`--rescore`, no regeneration): the 19 fallback rows left the aspect
+  pairing (guard 14 → 12 images), the iou pairing and the `FALLBACK_REF` verdict did
+  **not** move — the instrument was wrong but this time it was not load-bearing, and
+  you only get to say that because you re-ran the gate after fixing it. When a metric
+  contradicts your eyes, **fix the instrument and re-run the gate**; do not explain
+  the number away — and re-check that the published record still matches after the
+  fix. Evidence: `scripts/svg_toolkit.py` (`content_bbox_info`, `BBOX_SOURCE_*`),
+  `scripts/svg_fidelity.py` (`aspect_err_unverified`),
+  `benchmarks/results/unlimited_svg_preproc_gate_v2_metricfix.json`.
 - **Coverage metrics punish thin features.** IoU of ink overlap scored a legible,
   correct word conversion at ~0.3 because a 1-px stroke offset on an 8-px glyph loses
   most of its area. Report per-sample numbers so a reader can see where the metric is
