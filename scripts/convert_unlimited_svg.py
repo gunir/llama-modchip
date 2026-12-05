@@ -61,6 +61,26 @@ pos_table_shapes: dict[str, tuple[int, ...]] = {
     "v.position_embd.weight": (1024, 1025),
 }
 
+
+def grids_for(image_size: int) -> tuple:
+    """(sam_grid, clip_grid) per side for an ``image_size`` px single view.
+
+    SAM patch 16 -> sam_grid = V/16; downsample_ratio 4 -> clip_grid = V/64.
+    At the shipped VENDOR_IMAGE_SIZE this is (128, 32); at the checkpoint's
+    native 1024 it is (64, 16) — the un-interpolated source grids, so the two
+    interp helpers return the native tables verbatim.
+    """
+    return image_size // 16, image_size // 64
+
+
+def pos_table_shapes_for(image_size: int) -> dict:
+    """The position-table ``ne`` contract for an arbitrary (multiple-of-64) view."""
+    sam_grid, clip_grid = grids_for(image_size)
+    return {
+        "v.sam.pos_embd.weight": (768, sam_grid, sam_grid, 1),
+        "v.position_embd.weight": (1024, clip_grid * clip_grid + 1),
+    }
+
 TEXT_ARCH = "deepseek2-ocr"
 CLIP_ARCH = "clip"
 PROJECTOR_TYPE = "deepseekocr"          # NOT "unlimitedsvg" (F19: unknown to b12604)
@@ -759,7 +779,7 @@ def text_gguf_kv(cfg: dict) -> list:
     return kvs
 
 
-def vision_gguf_kv(cfg: dict) -> list:
+def vision_gguf_kv(cfg: dict, image_size: int = VENDOR_IMAGE_SIZE) -> list:
     """The full KV list of the mmproj (the ``ref`` GGUF's set + the 3 preproc keys)."""
     clip = cfg["clip_cfg"]
     sam = cfg["sam_cfg"]
@@ -805,7 +825,7 @@ def vision_gguf_kv(cfg: dict) -> list:
         # --- the three keys our N1 patch is about (exact spellings from
         #     tools/mtmd/mtmd-impl.h:57-59; F12: b12604 never reads
         #     KEY_PREPROC_IMAGE_SIZE without the patch) ---
-        kv_u32("clip.vision.preproc_image_size", VENDOR_IMAGE_SIZE),
+        kv_u32("clip.vision.preproc_image_size", image_size),
         kv_u32("clip.vision.preproc_min_tiles", 0),
         kv_u32("clip.vision.preproc_max_tiles", 0),
     ]
@@ -1094,8 +1114,9 @@ def build_text_tensors(cfg: dict) -> list:
     return specs
 
 
-def build_vision_tensors(cfg: dict) -> list:
+def build_vision_tensors(cfg: dict, image_size: int = VENDOR_IMAGE_SIZE) -> list:
     refs: dict = cfg["refs"]
+    sam_grid, clip_grid = grids_for(image_size)
     specs: list[TensorSpec] = []
 
     def add(hf: str, gg: str, dtype: int | None = None, transform=None) -> None:
@@ -1115,10 +1136,10 @@ def build_vision_tensors(cfg: dict) -> list:
     add("model.sam_model.patch_embed.proj.bias", "v.sam.patch_embd.bias")
     pos_ref = refs["model.sam_model.pos_embed"]
 
-    def sam_baked(_ref=pos_ref) -> Any:
-        return interp_sam_pos_emb(load_tensor(_ref), SAM_GRID)
+    def sam_baked(_ref=pos_ref, _n=sam_grid) -> Any:
+        return interp_sam_pos_emb(load_tensor(_ref), _n)
 
-    specs.append(TensorSpec("v.sam.pos_embd.weight", (1, SAM_GRID, SAM_GRID, int(sam["width"])),
+    specs.append(TensorSpec("v.sam.pos_embd.weight", (1, sam_grid, sam_grid, int(sam["width"])),
                             GGML_F32, sam_baked))
     for il in range(n_layer):
         p = "model.sam_model.blocks.%d." % il
@@ -1151,11 +1172,11 @@ def build_vision_tensors(cfg: dict) -> list:
     add("model.vision_model.embeddings.patch_embedding.weight", "v.patch_embd.weight")
     pos_clip = refs["model.vision_model.embeddings.position_embedding.weight"]
 
-    def clip_baked(_ref=pos_clip) -> Any:
-        return interp_clip_pos(load_tensor(_ref), CLIP_GRID)
+    def clip_baked(_ref=pos_clip, _n=clip_grid) -> Any:
+        return interp_clip_pos(load_tensor(_ref), _n)
 
     specs.append(TensorSpec("v.position_embd.weight",
-                            (CLIP_GRID * CLIP_GRID + 1, int(clip["width"])), GGML_F32, clip_baked))
+                            (clip_grid * clip_grid + 1, int(clip["width"])), GGML_F32, clip_baked))
     add("model.vision_model.pre_layrnorm.weight", "v.pre_ln.weight")
     add("model.vision_model.pre_layrnorm.bias", "v.pre_ln.bias")
     for il in range(int(clip["layers"])):
@@ -1284,7 +1305,8 @@ VISION_KV_REQUIRED = [
 
 
 def assert_contract(model: str | None, mmproj: str | GGUFMeta | None,
-                    template: str | None = None) -> None:
+                    template: str | None = None,
+                    image_size: int = VENDOR_IMAGE_SIZE) -> None:
     """Fail CLOSED, naming every wrong/missing key (plan N3 acceptance).
 
     This is the gate that catches F12 (a GGUF that cannot express the 2048 px
@@ -1300,7 +1322,11 @@ def assert_contract(model: str | None, mmproj: str | GGUFMeta | None,
         metas.append(path if isinstance(path, GGUFMeta) else read_gguf_meta(path))
     for meta in metas:
         is_text = meta.get("general.architecture") == TEXT_ARCH
-        contract = TEXT_KV_CONTRACT if is_text else VISION_KV_CONTRACT
+        contract = dict(TEXT_KV_CONTRACT) if is_text else dict(VISION_KV_CONTRACT)
+        if not is_text:
+            # the preproc triple describes the VIEW that was baked, which is
+            # --image-size, not necessarily the shipped VENDOR_IMAGE_SIZE
+            contract["clip.vision.preproc_image_size"] = int(image_size)
         required = TEXT_KV_REQUIRED if is_text else VISION_KV_REQUIRED
         base = os.path.basename(meta.path)
         for key, want in sorted(contract.items()):
@@ -1322,7 +1348,7 @@ def assert_contract(model: str | None, mmproj: str | GGUFMeta | None,
                     diffs.append(Diff("contract", "%s :: tokenizer.chat_template" % base,
                                       "does not match the --template that was requested"))
         else:
-            for name, want in pos_table_shapes.items():
+            for name, want in pos_table_shapes_for(image_size).items():
                 info = meta.tensor(name)
                 if info is None:
                     diffs.append(Diff("contract", "%s :: %s" % (base, name), "tensor is missing"))
@@ -1379,7 +1405,8 @@ def _dtype_eps(dtype: int) -> float:
 
 def compare_pos_tables(ours: str | GGUFMeta, oracle: str | GGUFMeta, *,
                        tol: float = 2.0 ** -11, checkpoint: str | None = None,
-                       straw_men: bool = True, quiet: bool = False) -> list:
+                       straw_men: bool = True, quiet: bool = False,
+                       image_size: int = VENDOR_IMAGE_SIZE) -> list:
     """Compare our baked 2048 position tables with the independent
     implementation (the ``oracle`` channel), element-wise.
 
@@ -1400,6 +1427,8 @@ def compare_pos_tables(ours: str | GGUFMeta, oracle: str | GGUFMeta, *,
     a = ours if isinstance(ours, GGUFMeta) else read_gguf_meta(ours)
     b = oracle if isinstance(oracle, GGUFMeta) else read_gguf_meta(oracle)
     refs = read_safetensors_index(checkpoint) if checkpoint else None
+    want_shapes = pos_table_shapes_for(image_size)
+    sam_grid, clip_grid = grids_for(image_size)
     rows = []
     fails: list[Diff] = []
 
@@ -1426,7 +1455,7 @@ def compare_pos_tables(ours: str | GGUFMeta, oracle: str | GGUFMeta, *,
         ("v.position_embd.weight", "model.vision_model.embeddings.position_embedding.weight", "clip"),
     ]
     for name, hf_name, kind in plan:
-        want = pos_table_shapes[name]
+        want = want_shapes[name]
         info_a = a.tensor(name)
         if info_a is None or tuple(info_a.shape) != tuple(want):
             fails.append(Diff("pos_table", name, "ours ne=%r, expected %r"
@@ -1446,7 +1475,7 @@ def compare_pos_tables(ours: str | GGUFMeta, oracle: str | GGUFMeta, *,
                        ours_f, oracle_f)]
         if straw_men and refs is not None and hf_name in refs:
             src = load_tensor(refs[hf_name])
-            n = SAM_GRID if kind == "sam" else CLIP_GRID
+            n = sam_grid if kind == "sam" else clip_grid
             for label, how in (("straw A: bicubic, antialias=False", "bicubic_no_antialias"),
                                ("straw B: bilinear, antialias=True", "bilinear")):
                 alt = _interp_alt(src, n, how, sam=(kind == "sam"))
@@ -1545,11 +1574,11 @@ def _print_tensors(specs: Sequence[TensorSpec]) -> None:
               % (s.name, "x".join(str(d) for d in s.ne), _GGML_TYPE_NAME[s.dtype], s.nbytes))
 
 
-def prepare(cfg: dict, rev: str | None) -> dict:
+def prepare(cfg: dict, rev: str | None, image_size: int = VENDOR_IMAGE_SIZE) -> dict:
     cfg = dict(cfg)
     cfg["rev"] = rev or "unknown"
     text_specs = build_text_tensors(cfg)
-    vision_specs = build_vision_tensors(cfg)
+    vision_specs = build_vision_tensors(cfg, image_size)
     total, shared, expert, n_expert = count_params(text_specs)
     cfg["text_size_label"] = _size_label(total, shared, expert, n_expert)
     cfg["text_params"] = total
@@ -1580,7 +1609,18 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--check-only", action="store_true",
                     help="do not convert; run the checks on what is already in --out-dir")
     ap.add_argument("--alignment", type=int, default=32)
+    ap.add_argument("--image-size", type=int, default=VENDOR_IMAGE_SIZE,
+                    help="single-view size V baked into the mmproj: written as "
+                         "clip.vision.preproc_image_size AND used as the "
+                         "position-table interpolation target grid "
+                         "(V/16 sam, V/64 clip per side). Must be a multiple of "
+                         "64. Default %d == the shipped vendor recipe; at the "
+                         "checkpoint-native 1024 the tables are the "
+                         "un-interpolated natives." % VENDOR_IMAGE_SIZE)
     args = ap.parse_args(argv)
+
+    if args.image_size % 64 != 0 or args.image_size <= 0:
+        ap.error("--image-size must be a positive multiple of 64, got %d" % args.image_size)
 
     if args.rev is not None and not re.fullmatch(r"[0-9a-f]{40}", args.rev):
         ap.error("--rev must be 40 hex characters, got %r" % args.rev)
@@ -1595,14 +1635,14 @@ def main(argv: list | None = None) -> int:
         if os.path.isfile(path) and os.path.getsize(path) != CKPT_SAFETENSORS_BYTES:
             raise ConvertError("%s is %d B, expected %d"
                                % (path, os.path.getsize(path), CKPT_SAFETENSORS_BYTES))
-    prepared = prepare(cfg, args.rev)
+    prepared = prepare(cfg, args.rev, image_size=args.image_size)
     cfg = prepared["cfg"]
     text_specs, vision_specs = prepared["text_specs"], prepared["vision_specs"]
     tok = build_tokenizer_arrays(args.checkpoint, int(cfg["lang"]["vocab_size"]))
 
     text_kvs = text_gguf_kv(cfg)
     add_tokenizer_kv(text_kvs, tok, CHAT_TEMPLATES[args.template])
-    vision_kvs = vision_gguf_kv(cfg)
+    vision_kvs = vision_gguf_kv(cfg, image_size=args.image_size)
 
     print("== %s (rev %s)" % (SOURCE_REPO, args.rev))
     print("   text tensors : %d (%d params, size_label %s)"
@@ -1656,7 +1696,7 @@ def main(argv: list | None = None) -> int:
         # the two position tables are EXPECTED to differ in shape from the
         # 1024 px reference (F17: [768,64,64,1] / [1024,257]); everything else
         # must be identical
-        allowed = set(pos_table_shapes)
+        allowed = set(pos_table_shapes_for(args.image_size))
         real = [d for d in diffs if not (d.key in allowed and d.kind == "shape")]
         baked = [d for d in diffs if d.key in allowed and d.kind == "shape"]
         print("assert_tensor_parity MMPROJ vs ref: %d diffs (%d expected: the 2048-baked "
@@ -1664,7 +1704,7 @@ def main(argv: list | None = None) -> int:
         our_mmproj_meta = read_gguf_meta(mmproj_path)
         for d in real[:40]:
             print("   " + str(d))
-        for name, want in sorted(pos_table_shapes.items()):
+        for name, want in sorted(pos_table_shapes_for(args.image_size).items()):
             info = our_mmproj_meta.tensor(name)
             got = None if info is None else tuple(info.shape)
             ok = got == tuple(want)
@@ -1686,12 +1726,14 @@ def main(argv: list | None = None) -> int:
     try:
         assert_contract(text_path if want_text else None,
                         mmproj_path if want_vision else None,
-                        template=CHAT_TEMPLATES[args.template] if want_text else None)
+                        template=CHAT_TEMPLATES[args.template] if want_text else None,
+                        image_size=args.image_size)
     except AssertionError as exc:
         print(str(exc))
         rc |= 1
     if want_vision and args.oracle_mmproj:
-        fails = compare_pos_tables(mmproj_path, args.oracle_mmproj, checkpoint=args.checkpoint)
+        fails = compare_pos_tables(mmproj_path, args.oracle_mmproj, checkpoint=args.checkpoint,
+                                   image_size=args.image_size)
         if fails:
             rc |= 1
             for d in fails:
