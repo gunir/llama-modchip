@@ -74,6 +74,16 @@ class Score:
     n_paths: int = 0
     n_image_elems: int = 0
     aspect_err_ink: Optional[float] = None
+    #: Naive canvas-vs-ink aspect error KEPT FOR RECORDS ONLY when the SVG's
+    #: content box was a fallback-canvas box (text-only / image-only trace:
+    #: the box is the canvas, not the trace). aspect_err_ink stays None in
+    #: that case — "not measurable", so a broken instrument can neither help
+    #: nor hurt an arm (§5); this field is what the naive computation said.
+    aspect_err_unverified: Optional[float] = None
+    #: provenance of the content box used for aspect_err_ink, from
+    #: svg_toolkit.content_bbox_info(): geometry | backdrop-dropped |
+    #: stroke-approx | fallback-canvas | none
+    bbox_source: str = "none"
     iou_ink: Optional[float] = None
     mae_luma: Optional[float] = None
     renderer: str = "none"
@@ -352,9 +362,20 @@ def score(
             src_bbox = None
     # bbox work is DELEGATED to svg_toolkit (N7) -- content box from `d`
     # commands + simple primitives, aspect comparison identical to §5.
-    s.aspect_err_ink = svg_toolkit.aspect_err_ink(
-        svg_toolkit.content_bbox(svg_text), src_bbox
-    )
+    # PROVENANCE MATTERS: a fallback-canvas box (text-only or image-only
+    # trace behind the vendor's full-canvas white background) is the CANVAS,
+    # not the trace. Scoring it would compare 1.0 against the image's real
+    # aspect — an instrument artefact identical in every arm (gate v2's
+    # wordmark 0.7612 / wordmark_small 0.9004). It is reported as NOT
+    # MEASURABLE (None) with the naive number kept in aspect_err_unverified.
+    info = svg_toolkit.content_bbox_info(svg_text)
+    s.bbox_source = info.source
+    naive = svg_toolkit.aspect_err_ink(info.box, src_bbox)
+    if info.source == svg_toolkit.BBOX_SOURCE_FALLBACK_CANVAS:
+        s.aspect_err_ink = None
+        s.aspect_err_unverified = naive
+    else:
+        s.aspect_err_ink = naive
 
     # ---- Tier-2 (only if a renderer resolved) ----------------------------
     if renderer == "auto":

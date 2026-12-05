@@ -204,6 +204,7 @@ class SvgToolkitGeometryTest(unittest.TestCase):
             '<path d="M200 300H700V800H200Z"/></g>'
         )
         self.assertEqual(tk.content_bbox(vendor), (200.0, 300.0, 700.0, 800.0))
+        self.assertEqual(tk.content_bbox_info(vendor).source, "backdrop-dropped")
         self.assertEqual(
             tk.content_bbox(vendor, ignore_backdrop=False), (0.0, 0.0, 1024.0, 1024.0)
         )
@@ -213,12 +214,18 @@ class SvgToolkitGeometryTest(unittest.TestCase):
             '<circle cx="50" cy="25" r="10"/></svg>'
         )
         self.assertEqual(tk.content_bbox(alt), (40.0, 15.0, 60.0, 35.0))
-        # everything covering the canvas -> keep it, never return None
+        # everything covering the canvas -> content_bbox still returns the
+        # box (records), but it is LABELLED fallback-canvas: the box is the
+        # canvas, not the trace, and a scorer must treat it as NOT measurable.
+        # The old expectation ("keep it, score it") was the bug: gate v2
+        # scored exactly this box as wordmark's 0.7612 in every arm.
         only = '<svg viewBox="0 0 10 10"><path d="M0 0H10V10H0Z"/></svg>'
         self.assertEqual(tk.content_bbox(only), (0.0, 0.0, 10.0, 10.0))
+        self.assertEqual(tk.content_bbox_info(only).source, "fallback-canvas")
         # an element at 100% width but 50% height is content, not a backdrop
         band = '<svg viewBox="0 0 100 100"><path d="M0 0H100V50H0Z"/></svg>'
         self.assertEqual(tk.content_bbox(band), (0.0, 0.0, 100.0, 50.0))
+        self.assertEqual(tk.content_bbox_info(band).source, "geometry")
 
     def test_aspect_err_detects_half_scale(self):
         # half-scale output keeps the aspect: the §5 discriminator is ~0
@@ -238,6 +245,110 @@ class SvgToolkitGeometryTest(unittest.TestCase):
         self.assertIsNone(tk.aspect_err_ink((0, 0, 10, 10), None))
         self.assertIsNone(tk.aspect_err_ink((0, 0, 0, 10), (0, 0, 10, 10)))
         self.assertIsNone(tk.aspect_err_ink((0, 0, 10, 10), (5, 5, 5, 9)))
+
+
+class SvgToolkitBboxProvenanceTest(unittest.TestCase):
+    """content_bbox_info / report flags / digest provenance (the gate-v2
+    'instrument hole': a text-only trace behind the vendor white background
+    produced a canvas-sized 'content box' that was SCORED as if measured)."""
+
+    BACKDROP = ('<g id="background"><path d="M0 0H1024V1024H0Z" '
+                'fill="#ffffff"/></g>')
+
+    def text_only_doc(self):
+        return ('<svg xmlns="http://www.w3.org/2000/svg" width="1024" '
+                'height="1024" viewBox="0 0 1024 1024">' + self.BACKDROP +
+                '<text x="100" y="524" font-size="85">vector</text></svg>')
+
+    def test_text_only_document_is_labelled_not_measured(self):
+        doc = self.text_only_doc()
+        info = tk.content_bbox_info(doc)
+        self.assertEqual(info.source, "fallback-canvas")
+        self.assertEqual(info.box, (0.0, 0.0, 1024.0, 1024.0))  # kept, records
+        self.assertTrue(info.has_geometry)     # the backdrop IS geometry bytes
+        self.assertFalse(info.has_nonbackdrop_geometry)
+        self.assertTrue(info.text_only)
+        self.assertFalse(info.no_geometry)     # geometry exists; it is backdrop
+        self.assertFalse(info.image_only)
+        rep = tk.parse_and_validate(doc)
+        self.assertEqual(rep.bbox_source, "fallback-canvas")
+        self.assertTrue(rep.text_only)
+        d = tk.digest(doc, rep)
+        self.assertEqual(d["bbox_source"], "fallback-canvas")
+        self.assertTrue(d["text_only"])
+        # the naive number still exists at the box level (it is the BOX that
+        # is a fallback, and aspect_err_ink() is a pure box-vs-box function);
+        # this is precisely the value gate v2 wrongly attributed to the arms
+        self.assertGreater(
+            tk.aspect_err_ink(info.box, (100.0, 450.0, 900.0, 560.0)), 0.8)
+
+    def test_text_only_without_any_geometry(self):
+        doc = ('<svg viewBox="0 0 1024 1024"><text x="10" y="20">hi</text>'
+               '</svg>')
+        info = tk.content_bbox_info(doc)
+        self.assertIsNone(info.box)
+        self.assertEqual(info.source, "none")
+        self.assertTrue(info.no_geometry)
+        self.assertTrue(info.text_only)
+        rep = tk.parse_and_validate(doc)
+        self.assertTrue(rep.no_geometry)
+        self.assertEqual(tk.digest(doc, rep)["bbox_source"], "none")
+
+    def test_image_only_document(self):
+        # <image> carries no geometry we box: same fallback, image_only flag
+        doc = ('<svg xmlns="http://www.w3.org/2000/svg" width="1024" '
+               'height="1024" viewBox="0 0 1024 1024">' + self.BACKDROP +
+               '<image href="x.png" x="0" y="0" width="1024" height="512"/>'
+               '</svg>')
+        info = tk.content_bbox_info(doc)
+        self.assertEqual(info.source, "fallback-canvas")
+        self.assertTrue(info.image_only)
+        self.assertFalse(info.text_only)
+        self.assertFalse(info.has_text)
+        rep = tk.parse_and_validate(doc)
+        self.assertTrue(rep.image_only)
+        self.assertEqual(tk.digest(doc, rep)["image_only"], True)
+
+    def test_image_only_without_geometry_or_text(self):
+        doc = ('<svg viewBox="0 0 100 50"><image href="x.png" x="0" y="0" '
+               'width="100" height="50"/></svg>')
+        info = tk.content_bbox_info(doc)
+        self.assertIsNone(info.box)
+        self.assertEqual(info.source, "none")
+        self.assertTrue(info.no_geometry)
+        self.assertTrue(info.image_only)
+
+    def test_text_plus_one_path_is_measurable_geometry(self):
+        # the moment ONE real glyph-as-path exists, the box is the trace: the
+        # text_only flag clears and the box is scored normally
+        doc = ('<svg viewBox="0 0 1024 1024">' + self.BACKDROP +
+               '<text x="10" y="20">hi</text>'
+               '<path d="M200 300H700V800H200Z"/></svg>')
+        info = tk.content_bbox_info(doc)
+        self.assertEqual(info.source, "backdrop-dropped")
+        self.assertEqual(info.box, (200.0, 300.0, 700.0, 800.0))
+        self.assertTrue(info.has_text)
+        self.assertFalse(info.text_only)
+        rep = tk.parse_and_validate(doc)
+        self.assertFalse(rep.text_only)
+        self.assertEqual(tk.digest(doc, rep)["bbox_source"], "backdrop-dropped")
+
+    def test_plain_geometry_document_source_is_geometry(self):
+        doc = '<svg viewBox="0 0 100 100"><path d="M10 10H90V90H10Z"/></svg>'
+        self.assertEqual(tk.content_bbox_info(doc).source, "geometry")
+
+    def test_stroke_only_primitives_are_stroke_approx(self):
+        # a box from <line>/<polyline> omits the stroke width: still a real
+        # measurement (measurable), but labelled as an approximation
+        doc = ('<svg viewBox="0 0 100 100"><line x1="0" y1="0" x2="80" '
+               'y2="80" stroke="black" stroke-width="4"/></svg>')
+        info = tk.content_bbox_info(doc)
+        self.assertEqual(info.source, "stroke-approx")
+        self.assertEqual(info.box, (0.0, 0.0, 80.0, 80.0))
+        # a filled path alongside lifts the approximation label
+        doc2 = ('<svg viewBox="0 0 100 100"><line x1="0" y1="0" x2="80" '
+                'y2="80"/><path d="M10 10H20"/></svg>')
+        self.assertEqual(tk.content_bbox_info(doc2).source, "geometry")
 
 
 class SvgToolkitTidyDigestTest(unittest.TestCase):
@@ -531,6 +642,61 @@ class SvgCorpusFidelityTest(unittest.TestCase):
             self.assertEqual(payload["renderer"], "none")
             self.assertIsNone(payload["iou_ink"])
             self.assertIsNotNone(payload["aspect_err_ink"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @unittest.skipUnless(_HAS_PIL, "PIL required")
+    def test_score_text_only_aspect_is_not_measured(self):
+        # THE GATE-V2 INSTRUMENT HOLE: a trace whose only content is <text>
+        # behind the vendor full-canvas white background has NO content box —
+        # the old code scored the CANVAS as if it were the trace (wordmark's
+        # identical 0.7612 in every arm). The fixed contract: aspect_err_ink
+        # is None (not measurable: can neither help nor hurt an arm) and the
+        # naive number survives in aspect_err_unverified for records.
+        tmp = tempfile.mkdtemp(prefix="svg_fidelity_textonly_")
+        try:
+            corpus = svg_corpus.build_corpus(os.path.join(tmp, "corpus"),
+                                             size=128)
+            # a NON-square ink box: the naive canvas comparison must be a
+            # big fake number, which is exactly what must now be excluded
+            src = next(p for p in corpus if p.name == "wordmark.png")
+            ink, _mask = svg_fidelity.ink_bbox_and_mask(str(src))
+            self.assertIsNotNone(ink)
+            self.assertNotAlmostEqual(ink[2] - ink[0], ink[3] - ink[1], places=1)
+            svg = os.path.join(tmp, "trace.svg")
+            with open(svg, "w", encoding="utf-8") as fh:
+                fh.write('<svg xmlns="http://www.w3.org/2000/svg" '
+                         'width="1024" height="1024" viewBox="0 0 1024 1024">'
+                         '<g id="background"><path d="M0 0H1024V1024H0Z" '
+                         'fill="#fff"/></g>'
+                         '<text x="100" y="524" font-size="85">vector</text>'
+                         '</svg>')
+            s = svg_fidelity.score(str(src), svg, renderer="none")
+            self.assertIsNone(s.aspect_err_ink)      # NOT MEASURABLE
+            self.assertEqual(s.bbox_source, "fallback-canvas")
+            self.assertIsNotNone(s.aspect_err_unverified)
+            # the kept number is exactly the naive box-vs-box computation
+            self.assertAlmostEqual(
+                s.aspect_err_unverified,
+                tk.aspect_err_ink((0.0, 0.0, 1024.0, 1024.0), ink), places=12)
+            # and it is the same number for EVERY arm: that is the proof the
+            # old metric measured the source image, not the trace
+            self.assertGreater(s.aspect_err_unverified, 0.3)
+            # a measurable document is untouched by the rule
+            s2 = svg_fidelity.score(str(src), TRACE_SVG, renderer="none")
+            self.assertIsNotNone(s2.aspect_err_ink)
+            self.assertIsNone(s2.aspect_err_unverified)
+            self.assertEqual(s2.bbox_source, "geometry")
+            # JSON record carries the new fields (gate JSON is the record)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = svg_fidelity.main([str(src), svg, "--renderer", "none",
+                                        "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf_out.getvalue())
+            self.assertIsNone(payload["aspect_err_ink"])
+            self.assertIsNotNone(payload["aspect_err_unverified"])
+            self.assertEqual(payload["bbox_source"], "fallback-canvas")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

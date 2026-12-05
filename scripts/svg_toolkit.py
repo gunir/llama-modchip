@@ -14,6 +14,9 @@ Public surface:
   SvgReport           structural facts about one SVG document
   parse_and_validate  never raises; malformed/truncated input becomes a report
   content_bbox        bbox of drawn geometry from `d` data + simple primitives
+  content_bbox_info   the same box PLUS its provenance (bbox_source, flags): a
+                      box that is only the canvas (text/image-only trace) is a
+                      FALLBACK, not a measurement — callers must not score it
   tidy                provably-safe trimming (post-</svg>, comments, gaps)
   digest              <=1536 B JSON-serialisable summary for the agent
   _scrub_control_seqs neutralises chat-template / tool-call control literals
@@ -79,7 +82,29 @@ _PRIMITIVE_RE = re.compile(
 _TEXT_ELEM_RE = re.compile(
     r"<text\b[^>]*>(.*?)</text\s*>", re.DOTALL | re.IGNORECASE
 )
+# Presence probes used by content_bbox_info: a document whose "content" is
+# only <text> or only <image> has NO geometry we can box, and the canvas
+# fallback that produces must be labelled as such (see BboxInfo.source).
+_TEXT_TAG_RE = re.compile(r"<text\b", re.IGNORECASE)
+_IMAGE_TAG_RE = re.compile(r"<image\b", re.IGNORECASE)
 _PATH_CMDS = "MmLlHhVvCcSsQqTtAaZz"
+
+#: content_bbox_info().source values — HOW the returned box was obtained.
+#:   geometry          real path/primitive coordinates, nothing dropped
+#:   backdrop-dropped  real coordinates after removing full-canvas backdrops
+#:   stroke-approx     only stroked line/polyline primitives contributed; the
+#:                     coordinate box ignores stroke width (an approximation
+#:                     of the painted box, still a measurement)
+#:   fallback-canvas   NO content geometry survived: the "box" is the canvas
+#:                     (text-only / image-only / backdrop-only documents).
+#:                     NOT MEASURABLE — aspect comparisons against it compare
+#:                     the canvas, not the trace, and must be reported None.
+#:   none              no geometry at all; no box returned (content_bbox = None)
+BBOX_SOURCE_GEOMETRY = "geometry"
+BBOX_SOURCE_BACKDROP_DROPPED = "backdrop-dropped"
+BBOX_SOURCE_STROKE_APPROX = "stroke-approx"
+BBOX_SOURCE_FALLBACK_CANVAS = "fallback-canvas"
+BBOX_SOURCE_NONE = "none"
 
 
 @dataclass
@@ -95,6 +120,17 @@ class SvgReport:
     has_viewBox: bool = False
     viewBox: Optional[Box] = None
     content_bbox: Optional[Box] = None
+    #: how content_bbox was obtained: see BBOX_SOURCE_* constants
+    #: ("fallback-canvas" means the box is the canvas, NOT the trace)
+    bbox_source: str = BBOX_SOURCE_NONE
+    #: True: the document has <text> but no non-backdrop geometry — its only
+    #: content is text, so any "content box" is a canvas fallback.
+    text_only: bool = False
+    #: True: no path/primitive geometry at all (empty or markup-only document)
+    no_geometry: bool = False
+    #: True: the document's only visual elements are <image> (no geometry,
+    #: no text) — same not-measurable situation as text_only.
+    image_only: bool = False
     warnings: List[str] = field(default_factory=list)
     last_good_offset: int = 0
     control_seq_scrubbed: bool = False
@@ -229,7 +265,12 @@ def parse_and_validate(svg_text: str) -> SvgReport:
     rep = SvgReport()
     rep.control_seq_scrubbed = _needs_scrub(svg_text)
     rep.closed = _SVG_CLOSE_RE.search(svg_text) is not None
-    rep.content_bbox = content_bbox(svg_text)
+    info = content_bbox_info(svg_text)
+    rep.content_bbox = info.box
+    rep.bbox_source = info.source
+    rep.text_only = info.text_only
+    rep.no_geometry = info.no_geometry
+    rep.image_only = info.image_only
 
     parse_error: Optional[str] = None
     root = None
@@ -601,8 +642,14 @@ def _merge_box(
     return acc
 
 
-def _primitive_boxes(svg_text: str) -> List[List[float]]:
+def _primitive_boxes(svg_text: str) -> List[Tuple[List[float], bool]]:
     """Boxes of simple shapes: rect, circle, ellipse, line, polyline, polygon.
+
+    Returns one (box, stroke_only) per element. `stroke_only` marks the two
+    primitives that are ALWAYS stroked and never enclose a fill area that
+    dominates (`line`, `polyline`): their coordinate box omits the stroke
+    width, so it approximates the painted box instead of bounding it — the
+    honest label for such a union is BBOX_SOURCE_STROKE_APPROX.
 
     Real model output mixes these with <path>; ignoring them would shrink
     the content bbox of otherwise-valid documents. Coordinates are taken in
@@ -610,7 +657,7 @@ def _primitive_boxes(svg_text: str) -> List[List[float]]:
     disguise, §5). Malformed shapes are skipped, never fatal. One box per
     element (not a merged union), so _drop_backdrops can judge each element.
     """
-    boxes: List[List[float]] = []
+    boxes: List[Tuple[List[float], bool]] = []
     for m in _PRIMITIVE_RE.finditer(svg_text):
         name = m.group(1).lower()
         attrs = _attrs_of(m.group(2))
@@ -650,7 +697,7 @@ def _primitive_boxes(svg_text: str) -> List[List[float]]:
             continue  # malformed primitive: skip
         if w < 0 or h < 0:
             continue
-        boxes.append([x, y, x + w, y + h])
+        boxes.append(([x, y, x + w, y + h], name in ("line", "polyline")))
     return boxes
 
 
@@ -687,13 +734,126 @@ def _covers_canvas(box: Box, canvas: Box, frac: float = _BACKDROP_COVER) -> bool
 
 
 def _drop_backdrops(
-    boxes: List[List[float]], canvas: Optional[Box], frac: float = _BACKDROP_COVER
-) -> List[List[float]]:
-    """Drop elements spanning the whole canvas - unless that is all there is."""
+    boxes: List[Tuple[List[float], bool]],
+    canvas: Optional[Box],
+    frac: float = _BACKDROP_COVER,
+) -> Tuple[List[Tuple[List[float], bool]], List[Tuple[List[float], bool]]]:
+    """Split into (kept, dropped): dropped = elements spanning the whole canvas.
+
+    Returns (boxes, []) when the canvas is unknown or nothing covers it, and
+    ([], boxes) when EVERY element covers it — the caller must then label the
+    union as a canvas fallback, not content (a text-only trace behind its own
+    white background is the case that produced the gate's fake 0.7612).
+    """
     if canvas is None or not boxes:
-        return list(boxes)
-    kept = [b for b in boxes if not _covers_canvas(b, canvas, frac)]
-    return kept or list(boxes)
+        return list(boxes), []
+    kept = [b for b in boxes if not _covers_canvas(b[0], canvas, frac)]
+    if not kept:
+        return [], list(boxes)
+    return kept, [b for b in boxes if b not in kept]
+
+
+@dataclass
+class BboxInfo:
+    """content_bbox's box WITH its provenance (see BBOX_SOURCE_* constants).
+
+    A caller that SCORES the box must treat source == fallback-canvas as
+    "not measurable": the box is the canvas, so an aspect comparison
+    measures the source image, not the trace (gate v2 recorded exactly that
+    as wordmark's 0.7612 / wordmark_small's 0.9004 in every arm).
+    """
+
+    box: Optional[Box] = None
+    source: str = BBOX_SOURCE_NONE
+    #: the document contains at least one path/primitive we could box
+    has_geometry: bool = False
+    #: at least one such element is NOT a full-canvas backdrop
+    has_nonbackdrop_geometry: bool = False
+    has_text: bool = False
+    has_image: bool = False
+    #: convenience flags (same rules SvgReport reports; see SvgReport)
+    text_only: bool = False
+    no_geometry: bool = False
+    image_only: bool = False
+
+
+def content_bbox_info(
+    svg_text: str, *, ignore_backdrop: bool = True
+) -> BboxInfo:
+    """content_bbox() plus WHY the box is what it is. Never raises.
+
+    See content_bbox() for the geometry model. The source distinguishes a box
+    measured from the trace (`geometry`, `backdrop-dropped`, `stroke-approx`)
+    from one that merely equals the canvas (`fallback-canvas`: every element
+    that was found covers it — in practice the vendor white background behind
+    a <text>-only or <image>-only document) and from no box at all (`none`).
+    """
+    info = BboxInfo()
+    if not svg_text:
+        return info
+    stripped = _COMMENT_RE.sub("", svg_text)
+    info.has_text = _TEXT_TAG_RE.search(stripped) is not None
+    info.has_image = _IMAGE_TAG_RE.search(stripped) is not None
+    entries: List[Tuple[List[float], bool]] = []
+    for m in _D_ATTR_RE.finditer(stripped):
+        d = m.group(1) if m.group(1) is not None else m.group(2)
+        if not d:
+            continue
+        pts = _path_points(d)
+        if not pts:
+            continue  # malformed or empty: skip this path, never fatal
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        entries.append(([min(xs), min(ys), max(xs), max(ys)], False))
+    entries.extend(_primitive_boxes(stripped))
+    info.has_geometry = bool(entries)
+    info.no_geometry = not entries
+    if not entries:
+        # nothing boxable at all: text-only / image-only / empty document
+        info.text_only = info.has_text
+        info.image_only = info.has_image and not info.has_text
+        return info
+    kept = entries
+    dropped: List[Tuple[List[float], bool]] = []
+    # Backdrop classification ALWAYS runs (the text_only / image_only flags
+    # are document properties, not query properties); `ignore_backdrop` only
+    # decides which boxes the returned box/source are built from.
+    canvas = _canvas_box(stripped)
+    if canvas is None:
+        union = _merge_box(None, *entries[0][0])
+        for b in entries[1:]:
+            union = _merge_box(union, b[0][0], b[0][1], b[0][2], b[0][3])
+        canvas = (union[0], union[1], union[2], union[3])
+    content, dropped_ref = _drop_backdrops(entries, canvas)
+    info.has_nonbackdrop_geometry = bool(content)
+    info.text_only = info.has_text and not info.has_nonbackdrop_geometry
+    info.image_only = (info.has_image and not info.has_text
+                       and not info.has_nonbackdrop_geometry)
+    if ignore_backdrop:
+        kept, dropped = content, dropped_ref
+    if not kept:
+        # the ONLY geometry covers the canvas (or the caller asked to keep
+        # it): the text-only / image-only / backdrop-only trace whose
+        # "content box" is the white background. Labelled, never scored.
+        acc = _merge_box(None, *entries[0][0])
+        for b in entries[1:]:
+            acc = _merge_box(acc, b[0][0], b[0][1], b[0][2], b[0][3])
+        info.box = acc[0], acc[1], acc[2], acc[3]
+        info.source = BBOX_SOURCE_FALLBACK_CANVAS
+        return info
+    if all(stroke_only for _, stroke_only in kept):
+        # only stroked line/polyline primitives contributed: the coordinate
+        # box omits stroke width (an approximation of the painted box)
+        info.source = BBOX_SOURCE_STROKE_APPROX
+    elif dropped:
+        info.source = BBOX_SOURCE_BACKDROP_DROPPED
+    else:
+        info.source = BBOX_SOURCE_GEOMETRY
+    acc = _merge_box(None, *kept[0][0])
+    for b in kept[1:]:
+        acc = _merge_box(acc, b[0][0], b[0][1], b[0][2], b[0][3])
+    info.box = acc[0], acc[1], acc[2], acc[3]
+    return info
 
 
 def content_bbox(svg_text: str, *, ignore_backdrop: bool = True) -> Optional[Box]:
@@ -714,36 +874,14 @@ def content_bbox(svg_text: str, *, ignore_backdrop: bool = True) -> Optional[Box
     canvas, because the vendor model opens every document with a full-canvas
     white path. Keeping it would report the canvas as the content box and make
     the Tier-1 ``aspect_err_ink`` metric blind to the trace itself.
+
+    A NON-None return here is not automatically a MEASUREMENT: when every
+    element covers the canvas (a text-only trace behind its white background)
+    the returned box IS the canvas. Callers that score the box must ask how it
+    was obtained — use ``content_bbox_info()`` and treat
+    ``source == BBOX_SOURCE_FALLBACK_CANVAS`` as not measurable.
     """
-    if not svg_text:
-        return None
-    stripped = _COMMENT_RE.sub("", svg_text)
-    boxes: List[List[float]] = []
-    for m in _D_ATTR_RE.finditer(stripped):
-        d = m.group(1) if m.group(1) is not None else m.group(2)
-        if not d:
-            continue
-        pts = _path_points(d)
-        if not pts:
-            continue  # malformed or empty: skip this path, never fatal
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        boxes.append([min(xs), min(ys), max(xs), max(ys)])
-    boxes.extend(_primitive_boxes(stripped))
-    if not boxes:
-        return None
-    if ignore_backdrop:
-        canvas = _canvas_box(stripped)
-        if canvas is None:
-            union = _merge_box(None, *boxes[0])
-            for b in boxes[1:]:
-                union = _merge_box(union, b[0], b[1], b[2], b[3])
-            canvas = (union[0], union[1], union[2], union[3])
-        boxes = _drop_backdrops(boxes, canvas)
-    acc = _merge_box(None, *boxes[0])
-    for b in boxes[1:]:
-        acc = _merge_box(acc, b[0], b[1], b[2], b[3])
-    return acc[0], acc[1], acc[2], acc[3]
+    return content_bbox_info(svg_text, ignore_backdrop=ignore_backdrop).box
 
 
 def aspect_err_ink(
@@ -863,7 +1001,8 @@ def digest(svg_text: str, rep: SvgReport, *, max_bytes: int = 1536) -> dict:
                                  each string capped 200 -> 120 -> 80 -> 60 ->
                                  48 -> 32 chars)
       4. viewBox / has_viewBox
-      5. content_bbox
+      5. content_bbox (+ its provenance: bbox_source, and the text_only /
+         no_geometry / image_only flags — dropped together with the box)
       6. n_elements kept-alive flags (has_viewBox), then bytes
       7. everything except {valid, closed, root_tag, n_paths, n_image_elems,
          truncated_at}, and finally the root_tag string itself shrinks.
@@ -901,6 +1040,15 @@ def digest(svg_text: str, rep: SvgReport, *, max_bytes: int = 1536) -> dict:
             d["viewBox"] = list(rep.viewBox) if rep.viewBox else None
         if keep_bbox:
             d["content_bbox"] = list(rep.content_bbox) if rep.content_bbox else None
+            # provenance of that box: "fallback-canvas" means the box IS the
+            # canvas (text/image-only trace), NOT a measurement of the trace.
+            d["bbox_source"] = rep.bbox_source
+            if rep.text_only:
+                d["text_only"] = True
+            if rep.no_geometry:
+                d["no_geometry"] = True
+            if rep.image_only:
+                d["image_only"] = True
         if keep_extra:
             d["bytes"] = len(svg_text.encode("utf-8"))
         if elem_limit and rep.n_elements:
