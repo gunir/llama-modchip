@@ -9,9 +9,9 @@
   },
   "converter": {
     "script": "scripts/convert_unlimited_svg.py",
-    "repo_rev": "6cfd1e557c7c8ad9c7a47233f617aceeb561e9ef",
-    "engine_patch": "patches/upstream/unlimited-svg-mtmd-v1.patch",
-    "b12604": "46eb1742db6d2caec1bfa848c5702b1bdcc815e5",
+    "repo_rev": "79010fe73bb16b476dae4a36d2743dafb265ad2e",
+    "engine_patch": "patches/upstream/unlimited-svg-mtmd-v2.patch",
+    "engine_commit": "017c3a785bf2118947b3593f5f7696d4225f0306",
     "pin_source": "verified_reproducible"
   },
   "channels": {
