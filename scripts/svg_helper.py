@@ -17,6 +17,10 @@ Request shape — MEASURED on this host, not assumed (plan §7 step 8):
     DOES consume the image: usage.prompt_tokens = 1061 (= BOS + 1057 + " SVG:")
     and the server log prints ``decoding image batch 1/1, n_tokens_batch = 1057``
     (server at 46eb1742d, patched engine, mmproj preproc_image_size=2048).
+    (The shipping GGUF now bakes the ``vendor`` template instead — same output
+    for this request shape, ``<__media__> SVG:``; it only differs on a content
+    ARRAY under ``--jinja``, where passthrough would print a Python repr.  The
+    measurement above is what the NON-jinja path does, template never applied.)
     So chat/completions is the shipped shape.  The documented fallback
     ``POST /completion {"prompt":{"prompt_string":"<marker> SVG:",
     "multimodal_data":[b64]}}`` was also verified end-to-end (same 1057-token

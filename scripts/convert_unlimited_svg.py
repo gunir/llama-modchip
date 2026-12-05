@@ -164,7 +164,82 @@ TEMPLATE_SFT = (
     "{% if add_generation_prompt %}{{ '<|Assistant|>:' }}{% endif %}"
 )
 
-CHAT_TEMPLATES = {"passthrough": TEMPLATE_PASSTHROUGH, "sft": TEMPLATE_SFT}
+#: the template the SHIPPED (``local``) channel bakes: upstream's idea
+#: (``6f5b3a8``, Synchopate/Unlimited-SVG-GGUF) of a REAL Jinja template that
+#: renders a *content array* the vendor way, plus the part type this engine
+#: actually hands the template.  Why it exists: ``passthrough`` renders
+#: ``{{ m['content'] }}``, which is correct for a STRING content and garbage
+#: (a Python-list repr of the part dicts) for the OpenAI content ARRAY a
+#: generic GGUF loader -- or ``--jinja`` on a client that does not flatten it
+#: -- sends.
+#:
+#: Contract, all three clauses measured, not assumed:
+#:  (a) content array -> image part renders the media marker, text part renders
+#:      its text, IN ORDER; string content renders verbatim.
+#:  (b) NO ChatML / ``<|User|>`` / system / instruction wrapper, and NO
+#:      whitespace of its own: every Jinja tag is ``{%- ... -%}`` so the
+#:      tag's surrounding whitespace is stripped and the template emits only
+#:      what the parts say.  The vendor prompt is exactly ``<image> SVG:``
+#:      (``UnlimitedSVGForCausalLM.infer()`` -> ``format_messages(...,
+#:      sft_format='plain')``) and the prompt this repo MEASURED on the
+#:      shipping artefacts is ``BOS + ' SVG:'`` -- the marker is a
+#:      zero-width placeholder that mtmd replaces with the 1057 image tokens
+#:      (docs/UNLIMITED_SVG_OPTIMIZATIONS.md row 5/7), so anything the
+#:      template adds around it would be a real token in the vendor's slot.
+#:  (c) ``scripts/test_svg_chat_template.py`` RENDERS this string (jinja2 when
+#:      the interpreter has it, a self-contained mini-renderer otherwise) and
+#:      asserts the three required outputs.
+#:
+#: Media marker: the literal ``<__media__>`` for an ``image``/``image_url``
+#: part, exactly as upstream bakes it.  It must agree with
+#: ``svg_helper.MEDIA_MARKER_DEFAULT`` / ``MODCHIP_SVG_MEDIA_MARKER``
+#: (scripts/start_svg_server.sh always exports it as LLAMA_MEDIA_MARKER).
+#: The engine is NOT asked for the marker at render time: at the pinned sha
+#: ``media_marker`` is not a template global (grep of common/chat.cpp shows it
+#: only as a content-part type), and a ``{{ media_marker }}`` reference would
+#: render empty on an undefined variable.
+#:
+#: The ``media_marker`` part type is what llama-server hands a template that
+#: asks for typed content: it rewrites an ``image_url`` part into
+#: ``{"type": "media_marker", "text": <marker>}`` before rendering
+#: (tools/server/server-common.cpp ``oaicompat_content_load_media``), so a
+#: template that only knows ``image_url`` would skip such a part.  MEASURED on
+#: this engine, the chat path is even less fussy: a message that contains media
+#: is FLATTENED back into one string with the marker in place
+#: (common/chat.cpp:167 ``if (concat_typed_text || contains_media())``), which is
+#: why ``--jinja`` on the OLD ``passthrough`` GGUF still rendered the vendor
+#: prompt (docs row 5, and the /slots reading of TASK A).  The typed branches are
+#: therefore for the loaders that do pass an array (HF-style, and any future
+#: server that keeps the parts) -- and they render the marker, never a repr.
+TEMPLATE_VENDOR = (
+    "{%- for message in messages -%}"
+    "{%- if message['content'] is string -%}"
+    "{{ message['content'] }}"
+    "{%- else -%}"
+    "{%- for part in message['content'] -%}"
+    "{%- if part['type'] == 'image' or part['type'] == 'image_url' -%}"
+    "<__media__>"
+    "{%- elif part['type'] == 'media_marker' -%}"
+    "{{ part['text'] }}"
+    "{%- elif part['type'] == 'text' -%}"
+    "{{ part['text'] }}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+)
+
+CHAT_TEMPLATES = {
+    "passthrough": TEMPLATE_PASSTHROUGH,
+    "sft": TEMPLATE_SFT,
+    "vendor": TEMPLATE_VENDOR,
+}
+
+#: the template the ``local`` (shipping) channel is built with; N4 passes it to
+#: ``--template`` and stamps it in the manifest, so the artefact and its pin
+#: cannot disagree about what was baked.  ``passthrough`` stays the CLI default:
+#: an explicit ``--template`` is still how you ask for a different one.
+SHIPPED_TEMPLATE = "vendor"
 
 
 class ConvertError(RuntimeError):
@@ -1597,7 +1672,11 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--rev", default=None, help="40-hex checkpoint revision (recorded as metadata)")
     ap.add_argument("--out-dir", default=None, help="where the GGUFs are written")
     ap.add_argument("--template", choices=sorted(CHAT_TEMPLATES), default="passthrough",
-                    help="chat_template to write (V_A vs V_A2 of the bake-off)")
+                    help="chat_template to write (V_A vs V_A2 of the bake-off). "
+                         "Default 'passthrough' (unchanged behaviour for a caller "
+                         "that does not ask); the SHIPPED artefact set is built "
+                         "with '%s' by scripts/build_unlimited_svg_gguf.sh."
+                         % SHIPPED_TEMPLATE)
     ap.add_argument("--dry-run", action="store_true",
                     help="print the full KV list and the tensor name/shape list, write nothing")
     ap.add_argument("--components", choices=("text", "vision", "both"), default="both")

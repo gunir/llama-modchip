@@ -523,13 +523,40 @@ adopt_candidate() {
 
 # ------------------------------------------------------------------ convert ---
 # convert <text|vision|both> <out-dir> — the command line proven in step 4.
+#
+# The chat_template the SHIPPED (``local`` channel) artefact bakes is passed
+# explicitly: the converter's own ``--template`` DEFAULT stays ``passthrough``
+# (nobody's behaviour changes unless they ask), but a GGUF that will be handed
+# to ``--jinja`` or to a generic loader needs a template that renders a
+# CONTENT ARRAY the vendor way, which is ``vendor``.  The name is read from the
+# converter (convert_unlimited_svg.SHIPPED_TEMPLATE), never repeated here, and
+# emit_manifest() stamps the same resolved value into the manifest.
+CONVERT_TEMPLATE="${SVG_CONVERT_TEMPLATE:-}"
+resolve_convert_template() {
+    [[ -n "$CONVERT_TEMPLATE" ]] && return 0
+    resolve_conv_py || die "no python to read the shipped chat_template name from"
+    CONVERT_TEMPLATE="$("$CONV_PY" - "$SCRIPT_DIR" "${SVG_CONVERT_TEMPLATE:-}" <<'PYEOF_TMPL'
+import sys
+sys.path.insert(0, sys.argv[1])
+import convert_unlimited_svg as conv
+want = sys.argv[2] or conv.SHIPPED_TEMPLATE
+if want not in conv.CHAT_TEMPLATES:
+    sys.exit("unknown chat_template %r" % want)
+print(want)
+PYEOF_TMPL
+    )" || die "SVG_CONVERT_TEMPLATE='${SVG_CONVERT_TEMPLATE:-}' is not one of the converter's --template choices (see ${CONVERTER} --help)"
+    log "[i] chat_template for the local channel: ${CONVERT_TEMPLATE} (the converter's own default stays 'passthrough')"
+}
+
 convert() {
     local component="$1" out_dir="$2"
     resolve_conv_py || die "no python to run the converter with"
+    resolve_convert_template
     mkdir -p -- "$out_dir"
-    log "[*] converting (${component}) -> ${out_dir}"
+    log "[*] converting (${component}, --template ${CONVERT_TEMPLATE}) -> ${out_dir}"
     "$CONV_PY" "$CONVERTER" --checkpoint "$CKPT_DIR" --rev "$CKPT_REV" \
         --out-dir "$out_dir" --components "$component" \
+        --template "$CONVERT_TEMPLATE" \
         || die "converter failed for --components ${component} (see ${CONVERTER})"
 }
 
@@ -667,6 +694,7 @@ emit_manifest() {
 
     local repo_rev pins_ref pins_oracle pin_source f q8_b q8_s mm_b mm_s tmp
     local engine_pins engine_patch engine_commit
+    resolve_convert_template
     repo_rev="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
     [[ "$repo_rev" =~ ^[0-9a-f]{40}$ ]] || die "cannot read this repo's HEAD sha (git is required to stamp converter.repo_rev)"
     pins_ref="$(bash "$INSTALLER" --print-pins ref)"
@@ -708,6 +736,7 @@ PYEOF_PS
         "$CKPT_REPO" "$CKPT_REV" "$CKPT_LICENSE" "$CKPT_SHA256" \
         "$pin_source" "$NOT_REPRODUCIBLE" "$engine_commit" "$engine_patch" \
         "$Q8_NAME" "$q8_b" "$q8_s" "$MMPROJ_NAME" "$mm_b" "$mm_s" \
+        "$CONVERT_TEMPLATE" \
         > "$tmp" <<'PYEOF_MANIFEST'
 import json, sys
 
@@ -720,6 +749,7 @@ local = [
     {"file": a[12], "bytes": int(a[13]), "sha256": a[14]},
     {"file": a[15], "bytes": int(a[16]), "sha256": a[17]},
 ]
+chat_template = a[18]
 
 
 def channel_block(pin):
@@ -739,6 +769,10 @@ manifest = {
         "script": "scripts/convert_unlimited_svg.py",
         "repo_rev": repo_rev,
         "engine_patch": engine_patch,
+        # the chat_template name baked into channels.local's text GGUF, i.e.
+        # the --template THIS run passed (or would pass) to the converter: the
+        # pin and the metadata it describes can then never disagree.
+        "chat_template": chat_template,
         # the llama.cpp base commit the engine (and therefore the mmproj's
         # honoured image_size) was built at; formerly keyed "b12604", which
         # renamed itself every time the pin moved

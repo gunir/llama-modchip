@@ -418,7 +418,7 @@ the **evidence** — the test or log line that proves it, not a claim.
 | 2 | `ImageOps.pad` long edge → **2048**, aspect preserved | same function, `ImageOps.pad(rgb, (2048,2048), color=(127,127,127))` | same test (checks a non-square input's long edge and letterbox colour) |
 | 3 | centred on **gray-127 2048² canvas** | `PREP = (2048, 2048, (127,127,127))`; mtmd's own `image_pad_color` is already `{127,127,127}` | `test_prep_constant_matches_vendor`; `PREP[2] == (127,127,127)` |
 | 4 | **no tiling** | mmproj writes `preproc_min/max_tiles=0`; patch hunk 1 makes `0` mean "overview only" | absence of the `preproc_tiles:` log line (`assert_provenance`); gate JSON `tiles: 0` per arm (§9) |
-| 5 | prompt literally `" SVG:"` after `<image>` | `TEXT_AFTER_IMAGE = " SVG:"` + `passthrough` chat template (`{% for m in messages %}{{m['content']}}{% endfor %}`) renders the vendor's literal string | `usage.prompt_tokens = 1061` = BOS + 1057 + 3; vendor `modeling_unlimitedsvg.py:741` calls `format_messages(..., sft_format='plain')` — passthrough **is** the vendor form (this is why the plan's arm labels were swapped, §9) |
+| 5 | prompt literally `" SVG:"` after `<image>` | `TEXT_AFTER_IMAGE = " SVG:"` + the `passthrough` template the bake-off measured, now superseded in the shipping GGUF by the `vendor` template (`{% for message in messages %}` + per-part `image`/`image_url`/`media_marker`/`text` rendering), which renders the *same* literal string and additionally renders a content ARRAY instead of a Python repr | `usage.prompt_tokens = 1061` = BOS + 1057 + 3; vendor `modeling_unlimitedsvg.py:741` calls `format_messages(..., sft_format='plain')` — passthrough **is** the vendor form (this is why the plan's arm labels were swapped, §9) |
 | 6 | **one 2048 px global view** | `clip.vision.preproc_image_size=2048` read by patch hunk 2 | log line `load_hparams: image_size:         2048` (needs `-lv 4`), parsed by `read_provenance()` |
 | 7 | the view occupies **1057 LLM positions** (F7's "1024" = patches only) | mmproj tables + `view_seperator`; runtime `_check_prefix_tokens` re-checks every call | log `decoding image batch 1/1, n_tokens_batch = 1057`; gate JSON `image_tokens: 1057` |
 | 8 | position tables use the checkpoint's **own** interpolation (`F.interpolate` bicubic, **antialias=True**, `align_corners=False`) | `interp_clip_pos` / `interp_sam_pos_emb` in the converter port `get_abs_pos`/`get_abs_pos_sam` and bake `[1024,1025]` / `[768,128,128,1]` into the mmproj | `compare_pos_tables` vs the oracle: **bit-exact**; no-antialias and bilinear straw-men measurably worse (step-4 record) |
@@ -533,6 +533,14 @@ Tier-1 behaviour, but the SFT-wrapped model's mean `iou_ink` is **0.5871** vs th
 passthrough model's **0.7952** (and `mae_luma` 0.0855 vs 0.0480) — the
 `<|User|>…<|Assistant|>` wrapping *degrades* traces, consistent with the vendor
 calling `model.infer()` with the plain format. `passthrough` ships.
+
+**What `passthrough` ships today is the `vendor` template** (upstream `6f5b3a8`
+adopted): same prompt for every request the helper makes, but it renders a
+content *array* part-by-part (image → media marker, text → text, in order)
+instead of `{{ m['content'] }}`, which under Jinja turns an array into a Python
+repr. `passthrough` stays the converter's `--template` default; N4 builds the
+shipping artefacts with `--template vendor` and stamps `converter.chat_template`
+in the manifest. `scripts/test_svg_chat_template.py` renders all of them.
 
 ### Two `content_bbox` bugs the first gate run exposed (and what they did to the verdict)
 
