@@ -29,7 +29,11 @@ renders (`tokenizer.chat_template = "{% for m in messages %}{{m['content']}}{%
 endfor %}"`, read back out of the GGUF).  The plan's names are KEPT, the
 content is corrected:
 
-  V_A   our Q8_0 (passthrough template) + our 2048 mmproj + PATCHED binary
+  V_A   our Q8_0 + our 2048 mmproj + PATCHED binary (no --jinja: the server
+        concatenates the content parts, so no template is applied at all; the
+        GGUF used to carry the `passthrough` string when this arm was first
+        measured and now carries `vendor`, which renders the identical prompt
+        either way — the JSON records the template actually in the GGUF)
         -> THE ARTEFACT THAT SHIPS (asserts §6.5 provenance 2048 / 0 tiles)
   V_A2  our Q8_0 built with `--template sft` + our 2048 mmproj + PATCHED binary
         -> the plan's hypothesis arm (settles decision 14 by measurement)
@@ -415,9 +419,9 @@ VARIANTS: Dict[str, Dict[str, Any]] = {
         "expect_2048": True,
         "model_channel": "local",
         "mmproj_channel": "local",
-        "purpose": "our Q8_0 (passthrough template == the literal vendor "
-                   "prompt) + our 2048 mmproj + patched binary: THE ARTEFACT "
-                   "THAT SHIPS",
+        "purpose": "our Q8_0 (no --jinja: no template applied; the GGUF's baked "
+                   "chat_template is recorded per run) + our 2048 mmproj + "
+                   "patched binary: THE ARTEFACT THAT SHIPS",
     },
     "V_A2": {
         "binary": "bin_patched",
@@ -2318,11 +2322,12 @@ class Gate:
         return ("WORKSPACE_DIR=<workspace> MODCHIP_SVG_DIST=<dist> "
                 "python3 scripts/bench_unlimited_svg.py --variants %s "
                 "--corpus %s --max-tokens %d --image-deadline %g --mode %s "
-                "--temp %g --repeats %d --min-margin %g%s"
+                "--temp %g --repeats %d --min-margin %g%s%s"
                 % (",".join(self.variants), display(a.corpus), a.max_tokens,
                    a.image_deadline, a.mode, a.temp, self.repeats(),
                    float(getattr(a, "min_margin", DEFAULT_MIN_MARGIN)),
-                   " --baseline %s" % a.baseline if getattr(a, "baseline", "") else ""))
+                   " --baseline %s" % a.baseline if getattr(a, "baseline", "") else "",
+                   " --resample %s" % a.resample if getattr(a, "resample", "") else ""))
 
     def record(self) -> Dict[str, Any]:
         shipping = self.arms.get("V_A") or self.arms.get("V_A2")
@@ -2372,6 +2377,8 @@ class Gate:
                                              DEFAULT_MIN_MARGIN)),
                 "ctx_size": svg_helper.ctx_size(),
                 "image_tokens": svg_helper.IMAGE_TOKENS,
+                "prep_resample": os.environ.get("MODCHIP_SVG_PREP_RESAMPLE",
+                                                svg_helper.PREP_RESAMPLE_DEFAULT),
                 "timeout_note": "wall-clock per image is capped by "
                                 "--image-deadline; a truncated document says so "
                                 "in truncated_by",
@@ -2731,6 +2738,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="minimum mean PAIRED %s advantage the shipping arm "
                          "needs on the Tier-1-clean images (default %s)"
                          % (PRIMARY_METRIC, DEFAULT_MIN_MARGIN))
+    ap.add_argument("--resample", default="",
+                    help="prepare-step resample policy for THIS run: it sets "
+                         "MODCHIP_SVG_PREP_RESAMPLE, which is what "
+                         "svg_helper._prepare_raster() reads (empty = leave the "
+                         "environment/helper default alone). The knob exists to "
+                         "A/B auto vs bicubic on pixel art without editing code.")
     ap.add_argument("--rescore", default="",
                     help="comma list of stored run JSONs to re-score through "
                          "decide() WITHOUT starting a server (rows come from "
@@ -2952,6 +2965,15 @@ def rescore_main(args: argparse.Namespace, images: List[CorpusImage],
 def main(argv: Optional[List[str]] = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.resample:
+        # ONE source of truth for the filter: the helper's validated policy. The
+        # bench only sets the environment it would otherwise inherit, so a bad
+        # value is the helper's refusal, not a second validation here.
+        try:
+            svg_helper._resample_name(args.resample)
+        except svg_helper.HelperError as exc:
+            ap.error(str(exc))
+        os.environ["MODCHIP_SVG_PREP_RESAMPLE"] = args.resample.strip().lower()
     variants = parse_variants(args.variants)
     root = repo_root()
     if not args.out:

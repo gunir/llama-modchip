@@ -99,6 +99,26 @@ SAMPLING: Dict[str, float] = {"top_k": 0, "top_p": 1.0, "min_p": 0.0}
 #: vendor preprocessing contract F6: 2048x2048 canvas, pad colour gray(127).
 PREP: Tuple[int, int, Tuple[int, int, int]] = (2048, 2048, (127, 127, 127))
 
+#: Resample filter used by the ONE resize in the prepare step
+#: (``ImageOps.pad`` -> Pillow's ``method=``).  ``auto`` = detect block art and
+#: use ``nearest`` for it, else ``bicubic``; see ``_prepare_raster`` for the
+#: measurement that decided which of those two is the DEFAULT.
+#: Override: MODCHIP_SVG_PREP_RESAMPLE (validated; a bad value is a refusal).
+#: NOT "auto": the paired 36-generation probe below could not show that auto
+#: helps (pixel set mean delta +0.0232, one-sided bootstrap p = 0.261 on the
+#: three images that stayed Tier-1 clean in both arms, every delta inside the
+#: within-arm repeat spread), so the shipped default stays the vendor's
+#: BICUBIC and ``auto`` is opt-in.
+PREP_RESAMPLE_CHOICES = ("auto", "bicubic", "bilinear", "lanczos", "nearest", "box")
+PREP_RESAMPLE_DEFAULT = "bicubic"
+
+#: Candidate block edges (px) for ``detect_block_grid``.  Small on purpose: the
+#: question is "is this source EXACTLY a k-px grid", and k >= 4 because a 1/2 px
+#: "grid" is every image there is.  A source with k0-px blocks matches every
+#: candidate divisor of k0, so ``detect_block_grid`` returns the finest (smallest)
+#: k the round trip proves, not the artist's block size.
+PREP_BLOCK_GRID_CANDIDATES = (4, 8, 16, 32, 64, 128)
+
 #: the literal text the vendor prompt puts after the image ("<image> SVG:")
 TEXT_AFTER_IMAGE = " SVG:"
 
@@ -298,6 +318,25 @@ def timeout_s_default() -> float:
 
 def media_marker_env() -> str:
     return os.environ.get("MODCHIP_SVG_MEDIA_MARKER") or MEDIA_MARKER_DEFAULT
+
+
+def prep_resample() -> str:
+    """MODCHIP_SVG_PREP_RESAMPLE: the prepare step's resample policy.
+
+    Validated rather than tolerated: the value picks the filter that decides
+    what the model gets to see, so a typo must refuse (exit 75, the helper's
+    "do not proceed" code) instead of silently preparing the raster with
+    another one.  Empty/unset -> ``PREP_RESAMPLE_DEFAULT``.
+    """
+    raw = os.environ.get("MODCHIP_SVG_PREP_RESAMPLE") or ""
+    name = raw.strip().lower()
+    if not name:
+        return PREP_RESAMPLE_DEFAULT
+    if name not in PREP_RESAMPLE_CHOICES:
+        raise HelperError(
+            "MODCHIP_SVG_PREP_RESAMPLE=%r is not one of %s"
+            % (raw, "|".join(PREP_RESAMPLE_CHOICES)), EXIT_REFUSE)
+    return name
 
 
 def log_window_bytes() -> int:
@@ -1069,16 +1108,110 @@ def _kill_server_locked(pid: int, grace_s: float = 10.0) -> None:
 
 # ---------------------------------------------------------- preprocessing --
 
-def _prepare_raster(path: str, *, work_dir: str) -> str:
-    """Vendor preprocessing F6, EXACTLY: composite alpha onto WHITE,
-    ImageOps.pad long edge -> 2048 preserving aspect, centre on a gray
-    (127,127,127) 2048x2048 canvas.  Returns the prepared PNG path.
+def _resample_name(value: str) -> str:
+    """Validate one resample name (``auto`` + the five PIL filters we name).
+
+    An explicit ``_prepare_raster(resample=...)`` gets the same refusal as the
+    environment knob, so a bad value cannot reach ``ImageOps.pad`` as ``None``.
+    """
+    name = str(value or "").strip().lower()
+    if name not in PREP_RESAMPLE_CHOICES:
+        raise HelperError(
+            "resample=%r is not one of %s" % (value, "|".join(PREP_RESAMPLE_CHOICES)),
+            EXIT_REFUSE)
+    return name
+
+
+def block_grid_scales(rgb, candidates=PREP_BLOCK_GRID_CANDIDATES) -> List[int]:
+    """EVERY candidate k for which the source is EXACTLY a k-px block grid.
+
+    The predicate is falsifiable, not a heuristic: NEAREST-downscale to
+    ``(w//k, h//k)`` then NEAREST-upscale back to ``(w, h)`` and compare to the
+    source BYTE FOR BYTE.  PIL's NEAREST resize samples the source pixel
+    ``i*k + k//2`` (verified on this Pillow: an 8->2 round trip reads x=2 and
+    x=6), so a grid of flat ``k``-px blocks aligned to the origin reproduces
+    exactly, and anything with a ramp — a bicubic edge, antialiasing, a
+    photograph, a 1-px border that the sample point skips — does not.
+
+    Returns the list because a k0-px grid also matches every candidate DIVISOR
+    of k0 (a 16-px grid round-trips at 4 and 8 too): the true block edge is the
+    LARGEST match, the smallest is the finest claim that still holds exactly.
+    """
+    from PIL import Image  # lazy: the module import stays PIL-free
+    nearest = Image.Resampling.NEAREST
+    w, h = rgb.size
+    src = rgb.tobytes()
+    hits: List[int] = []
+    for k in candidates:
+        if k < 4 or w % k or h % k:
+            continue                      # k < 4 is not a claim, it is a tautology
+        small = rgb.resize((w // k, h // k), nearest)
+        if small.resize((w, h), nearest).tobytes() == src:
+            hits.append(k)
+    return hits
+
+
+def detect_block_grid(rgb, candidates=PREP_BLOCK_GRID_CANDIDATES) -> Optional[int]:
+    """The smallest proven k >= 4 if the source is exactly on a k-px block grid,
+    else None.  Truthy == "NEAREST would not invent a single pixel"."""
+    hits = block_grid_scales(rgb, candidates)
+    return hits[0] if hits else None
+
+
+def _prepare_raster(path: str, *, work_dir: str,
+                    resample: Optional[str] = None) -> str:
+    """Vendor preprocessing F6: composite alpha onto WHITE, ImageOps.pad long
+    edge -> 2048 preserving aspect, centre on a gray (127,127,127) 2048x2048
+    canvas.  Returns the prepared PNG path.
 
     The runtime (mtmd) pads/resizes AGAIN to its own 2048 view — that is the
     accepted double-pad of plan §10 finding 22 (square-in, square-out is a
     bicubic round-trip on an exact-size image; aspect_err_ink would expose
     any real drift).  Do NOT 'optimise' it away.
+
+    ``resample`` is the filter of that ONE pad/resize (Pillow's keyword is
+    ``method=``; ``ImageOps.pad`` is the single place it lands).  ``None``
+    defers to MODCHIP_SVG_PREP_RESAMPLE, whose default is ``bicubic`` — the
+    vendor's behaviour.
+
+    WHY A FILTER POLICY EXISTS AT ALL — MEASURED, not assumed (bench harness,
+    ``--repeats``, fresh server session per repeat, metric ``iou_ink``):
+
+      * the first probe (5 samples non-bicubic vs 3 samples bicubic, fresh
+        sessions): ``pixelated_icon`` 0.884 vs 0.635, one-sided exact p = 0.018,
+        because bicubic lays a ramp of overshoot pixels along EVERY block edge
+        and the model traces the ramps instead of the blocks — while
+        ``geometric_logo`` (antialiased beziers) went the OTHER way with the
+        SAME switch: 0.622 vs 0.882.  One global filter cannot win, so the
+        choice has to be made per input: that is what ``auto`` is.
+      * the paired confirmation (this session, 6 images x 3 repeats x 2
+        settings = 36 generations, shipping artefacts, V_A only, per-image
+        median, paired on the images Tier-1 clean in BOTH arms): pixel set
+        (pixel_icon_32/64 + pixelated_icon) mean delta **+0.0232**, 2/3 wins,
+        one-sided bootstrap p = **0.261**; the controls (wordmark) +0.0286; all
+        paired images +0.0245, p = 0.209.  The within-arm repeat spread was
+        0.0773-0.4615 (mean 0.187 auto / 0.133 bicubic) — i.e. every delta sits
+        INSIDE the noise floor of its own arm, and ``pixel_icon_64`` scored
+        WORSE under auto (-0.0553).  The detector works (the four pixel images
+        got a different prepared raster, the two controls a byte-identical one:
+        see the ``prepared_sha256`` fairness rows), the SCORE benefit did not
+        survive pairing.  So ``auto`` ships as an option, not as the default.
+
+    What ``auto`` does when asked: ``detect_block_grid`` on the source, NEAREST
+    for a source that is provably on a block grid (where NEAREST reproduces the
+    artist's pixels instead of inventing ramps), BICUBIC — untouched vendor
+    behaviour — for everything else.
+
+    HONEST CAVEAT: ``auto`` deviates from the vendor recipe on exactly ONE axis,
+    the resample filter of the 512 -> 2048 pad, and only for inputs the vendor's
+    own ``Image.open()`` + ``ImageOps.pad()`` would have been fed the same way
+    (it upscales a 512-px raster with bicubic regardless of what is on it).
+    Nothing else changes: alpha compositing, the 2048 canvas, the gray-127 pad
+    colour, the aspect handling and the mtmd double-pad are untouched, and with
+    the shipped default — or for any input ``auto`` does not flag — the prepared
+    raster is byte-identical to the old code.
     """
+    name = prep_resample() if resample is None else _resample_name(resample)
     try:
         from PIL import Image, ImageOps  # lazy: CI has stdlib+numpy only
     except ImportError as exc:  # pragma: no cover
@@ -1093,7 +1226,16 @@ def _prepare_raster(path: str, *, work_dir: str) -> str:
         rgb = base
     else:
         rgb = src.convert("RGB")
-    canvas = ImageOps.pad(rgb, (PREP[0], PREP[1]), color=PREP[2])
+    if name == "auto":
+        name = "nearest" if detect_block_grid(rgb) else "bicubic"
+    else:
+        name = _resample_name(name)
+    methods = {"nearest": Image.Resampling.NEAREST, "box": Image.Resampling.BOX,
+               "bilinear": Image.Resampling.BILINEAR,
+               "bicubic": Image.Resampling.BICUBIC,
+               "lanczos": Image.Resampling.LANCZOS}
+    canvas = ImageOps.pad(rgb, (PREP[0], PREP[1]), color=PREP[2],
+                          method=methods[name])
     os.makedirs(work_dir, exist_ok=True)
     stem = os.path.splitext(os.path.basename(path))[0]
     stem = re.sub(r"[^A-Za-z0-9._-]", "-", stem)[:80] or "image"

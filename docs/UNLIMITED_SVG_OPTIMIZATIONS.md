@@ -424,7 +424,8 @@ the **evidence** — the test or log line that proves it, not a claim.
 | 8 | position tables use the checkpoint's **own** interpolation (`F.interpolate` bicubic, **antialias=True**, `align_corners=False`) | `interp_clip_pos` / `interp_sam_pos_emb` in the converter port `get_abs_pos`/`get_abs_pos_sam` and bake `[1024,1025]` / `[768,128,128,1]` into the mmproj | `compare_pos_tables` vs the oracle: **bit-exact**; no-antialias and bilinear straw-men measurably worse (step-4 record) |
 | 9 | **greedy** sampling, `max_new_tokens=30000`, no ngram/rep penalties (§6) | per-request `SAMPLING` + server `--samplers` chain | `test_sampling_block_matches_vendor_contract`; `start_svg_server.sh --print-args` (the argv the bench captures) |
 
-**Two known, deliberate deviations from the vendor:**
+**Three known, deliberate deviations from the vendor** (the third is
+opt-in, so the shipped default path is the vendor's, byte for byte):
 
 1. **We bake the position tables instead of resampling per forward.** b12604's
    deepseekocr graph *would* resample both tables at runtime
@@ -439,6 +440,24 @@ the **evidence** — the test or log line that proves it, not a claim.
    hparams.image_size`). For a square-in/square-out 2048 image this is a bicubic
    round-trip at identical size — accepted noise (plan §10 finding 22); real
    drift would show up as `aspect_err_ink`, which it does not (§9).
+3. **Opt-in only: the resample filter of that pad**
+   (`MODCHIP_SVG_PREP_RESAMPLE=auto|bicubic|bilinear|lanczos|nearest|box`,
+   default **bicubic** = the vendor's `Image.open` + `ImageOps.pad`). `auto` runs
+   `svg_helper.detect_block_grid()` on the source — NEAREST down/up-round-trip,
+   byte-exact comparison, so it is a falsifiable predicate and not a guess — and
+   uses NEAREST only for a source that is provably on a k-px block grid
+   (the four `pixel*` corpus images: k = 8/16/32/64; the other ten corpus images,
+   a photograph and the anti-aliased bench renders: no match, so bicubic).
+   Measured, 6 images × 3 repeats × 2 settings = 36 generations on the shipping
+   artefacts, paired per-image medians (`iou_ink`): pixel set **+0.0232**
+   (2/3 wins, one-sided bootstrap p = **0.261**), and `pixel_icon_64` got *worse*
+   (−0.0553) — all inside the within-arm repeat spread of 0.077–0.4615. The
+   earlier 5-vs-3-sample probe had shown `pixelated_icon` 0.884 vs 0.635
+   (p = 0.018) and `geometric_logo` 0.622 vs 0.882 in the same switch, which is
+   why a *detector* rather than a global filter. The paired run did not carry
+   that far enough, so **the default is the vendor's bicubic** and `auto` is
+   opt-in; the two control images' prepared rasters are byte-identical between
+   the arms either way (`prepared_sha256` fairness rows in the run JSON).
 
 ---
 

@@ -165,6 +165,207 @@ class PrepareRasterTest(unittest.TestCase):
         self.assertEqual(sh.TIMEOUT_S_DEFAULT, 900)
 
 
+def _rgb_set(img):
+    """The set of RGB triples in an image (no getdata(): deprecated in Pillow 13)."""
+    raw = img.convert("RGB").tobytes()
+    return set(zip(raw[0::3], raw[1::3], raw[2::3]))
+
+
+class PrepareResamplePolicyTest(unittest.TestCase):
+    """The ``resample`` axis of the prepare step: the detector, the policy and
+    the bytes it produces.  Everything here is lazy-PIL: the module itself must
+    import without Pillow (test_svg_helper_imports_are_stdlib_only)."""
+
+    @staticmethod
+    def _block_png(path, sprite=8, block=16):
+        """Deterministic flat-colour block art: an 8x8 sprite NEAREST-upscaled by
+        ``block`` (the corpus situation: pixel art on a known grid)."""
+        from PIL import Image
+        art = Image.new("RGB", (sprite, sprite))
+        px = art.load()
+        for y in range(sprite):
+            for x in range(sprite):
+                px[x, y] = ((x * 37) % 256, (y * 71) % 256, ((x + y) * 53) % 256)
+        big = art.resize((sprite * block, sprite * block), Image.Resampling.NEAREST)
+        big.save(path)
+        return big.size
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_detector_fires_on_exact_block_grid(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "blocks.png")
+            self._block_png(p, sprite=8, block=16)
+            rgb = Image.open(p).convert("RGB")
+            self.assertEqual(sh.detect_block_grid(rgb), 4)   # smallest match wins
+            self.assertEqual(sh.block_grid_scales(rgb), [4, 8, 16])
+            self.assertEqual(sh.block_grid_scales(rgb, candidates=(16, 32)), [16])
+            # 512-px canvas, 32-px blocks: the corpus pixel_icon_32 situation
+            self.assertEqual(sh.block_grid_scales(rgb, candidates=(8, 16, 32)),
+                             [8, 16])
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_detector_refuses_the_same_art_upscaled_with_bicubic(self):
+        """THE falsifiability test: same sprite, same size, BICUBIC upscale.
+        The ramps along every block edge make the round trip non-exact, so the
+        predicate must say "not block art"."""
+        from PIL import Image
+        art = Image.new("RGB", (8, 8))
+        px = art.load()
+        for y in range(8):
+            for x in range(8):
+                px[x, y] = ((x * 37) % 256, (y * 71) % 256, ((x + y) * 53) % 256)
+        ramped = art.resize((128, 128), Image.Resampling.BICUBIC)
+        self.assertIsNone(sh.detect_block_grid(ramped))
+        self.assertEqual(sh.block_grid_scales(ramped), [])
+        # and it is genuinely the ramps, not the size: the NEAREST twin fires
+        self.assertEqual(sh.detect_block_grid(
+            art.resize((128, 128), Image.Resampling.NEAREST)), 4)
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_detector_refuses_noise(self):
+        from PIL import Image
+        rng = __import__("random").Random(1234)          # seeded, not wall clock
+        im = Image.new("RGB", (64, 64))
+        px = im.load()
+        for y in range(64):
+            for x in range(64):
+                px[x, y] = (rng.randrange(256), rng.randrange(256), rng.randrange(256))
+        self.assertIsNone(sh.detect_block_grid(im))
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_detector_refuses_block_art_with_a_one_pixel_border(self):
+        """A 1-px off-grid border is exactly the detail NEAREST cannot carry:
+        the sample point skips it, so the source is NOT on the grid."""
+        from PIL import Image
+        art = Image.new("RGB", (8, 8), (10, 120, 200))
+        big = art.resize((64, 64), Image.Resampling.NEAREST)
+        self.assertEqual(sh.detect_block_grid(big), 4)
+        big.paste((255, 0, 0), (0, 0, 64, 1))              # 1-px top border
+        self.assertIsNone(sh.detect_block_grid(big))
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_prepare_raster_resample_nearest_bytes_are_pinned(self):
+        """``resample='nearest'`` produces the documented raster: the 16 block
+        colours and NOTHING else (bicubic would add a ramp of intermediates),
+        plus the byte-exact sha256 of the prepared PNG."""
+        import hashlib
+        from PIL import Image
+        # MEASURED with Pillow 13.0.0 (this host); regenerate deliberately.
+        pinned = "704b4046129dd5406dae7f0e61765fe83662198067bf9c9d6f209c38fa3cdee6"
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "blocks.png")
+            self._block_png(src, sprite=8, block=16)
+            out = sh._prepare_raster(src, work_dir=os.path.join(td, "prep"),
+                                     resample="nearest")
+            got = Image.open(out)
+            self.assertEqual(got.size, (2048, 2048))
+            colours = _rgb_set(got)
+            art = {(x * 37 % 256, y * 71 % 256, (x + y) * 53 % 256)
+                   for x in range(8) for y in range(8)}
+            self.assertTrue(colours.issubset(art | {(127, 127, 127)}),
+                            "nearest leaked interpolated colours: %d extra"
+                            % len(colours - art - {(127, 127, 127)}))
+            digest = hashlib.sha256(open(out, "rb").read()).hexdigest()
+            if Image.__version__.split(".")[0] == "13":
+                self.assertEqual(digest, pinned)
+            # and the explicit filter differs from the vendor default, which is
+            # the whole point of the knob
+            bic = sh._prepare_raster(src, work_dir=os.path.join(td, "prep"),
+                                     resample="bicubic")
+            self.assertNotEqual(digest,
+                                hashlib.sha256(open(bic, "rb").read()).hexdigest())
+            self.assertGreater(len(_rgb_set(Image.open(bic))), len(colours))
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_auto_picks_nearest_for_block_art_and_bicubic_otherwise(self):
+        import hashlib
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            blocks = os.path.join(td, "blocks.png")
+            self._block_png(blocks, sprite=8, block=16)
+            ramped = os.path.join(td, "ramped.png")
+            art = Image.new("RGB", (8, 8))
+            px = art.load()
+            for y in range(8):
+                for x in range(8):
+                    px[x, y] = ((x * 37) % 256, (y * 71) % 256, ((x + y) * 53) % 256)
+            art.resize((128, 128), Image.Resampling.BICUBIC).save(ramped)  # ramps
+            prep = os.path.join(td, "prep")
+
+            def sha(path, **kw):
+                return hashlib.sha256(open(sh._prepare_raster(path, work_dir=prep,
+                                                               **kw), "rb").read()).hexdigest()
+            self.assertEqual(sha(blocks, resample="auto"), sha(blocks, resample="nearest"))
+            self.assertNotEqual(sha(blocks, resample="auto"),
+                                sha(blocks, resample="bicubic"))
+            self.assertEqual(sha(ramped, resample="auto"), sha(ramped, resample="bicubic"))
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow not installed")
+    def test_the_shipped_default_is_the_untouched_vendor_path(self):
+        """No env, no argument == the old ``ImageOps.pad(rgb, ..., color=...)``
+        call, even for a source the detector WOULD flag: the default is
+        bicubic, so nobody's artefacts move unless they ask."""
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "blocks.png")
+            self._block_png(src, sprite=8, block=16)
+            prep = os.path.join(td, "prep")
+
+            def sha(**kw):
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    p = sh._prepare_raster(src, work_dir=prep, **kw)
+                    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+            self.assertEqual(sh.prep_resample(), "bicubic")
+            self.assertEqual(sha(), sha(resample="bicubic"))
+            self.assertNotEqual(sha(), sha(resample="nearest"))
+            with mock.patch.dict(os.environ, {"MODCHIP_SVG_PREP_RESAMPLE": "auto"}):
+                auto = hashlib.sha256(open(sh._prepare_raster(src, work_dir=prep),
+                                           "rb").read()).hexdigest()
+            self.assertNotEqual(auto, sha())     # opt-in changes block art only
+
+    def test_resample_policy_is_validated(self):
+        # explicit argument
+        for bad in ("bicube", "NEAREST-ISH", "", "auto-"):
+            with self.assertRaises(sh.HelperError):
+                sh._resample_name(bad)
+        self.assertEqual(sh._resample_name("Nearest"), "nearest")
+        self.assertEqual(sh._resample_name("auto"), "auto")
+        # environment
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(sh.prep_resample(), sh.PREP_RESAMPLE_DEFAULT)
+        with mock.patch.dict(os.environ, {"MODCHIP_SVG_PREP_RESAMPLE": "lanczos"}):
+            self.assertEqual(sh.prep_resample(), "lanczos")
+        with mock.patch.dict(os.environ, {"MODCHIP_SVG_PREP_RESAMPLE": "bicube"}):
+            with self.assertRaises(sh.HelperError) as cm:
+                sh.prep_resample()
+            self.assertEqual(cm.exception.exit_code, sh.EXIT_REFUSE)
+            self.assertIn("MODCHIP_SVG_PREP_RESAMPLE", str(cm.exception))
+        # and _prepare_raster refuses through the policy, before touching PIL
+        with mock.patch.dict(os.environ, {"MODCHIP_SVG_PREP_RESAMPLE": "nope"}):
+            with self.assertRaises(sh.HelperError):
+                sh._prepare_raster("/nonexistent.png", work_dir="/nonexistent")
+        self.assertEqual(sorted(sh.PREP_RESAMPLE_CHOICES),
+                         sorted(["auto", "bicubic", "bilinear", "lanczos",
+                                 "nearest", "box"]))
+
+    def test_svg_helper_imports_stay_stdlib_only(self):
+        """The module must import on a box with no PIL and no numpy: every PIL
+        use is inside a function (``detect_block_grid`` included)."""
+        src = os.path.join(SCRIPTS_DIR, "svg_helper.py")
+        with open(src, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=src, feature_version=(3, 11))
+        top = set()
+        for node in tree.body:                      # module scope ONLY
+            if isinstance(node, ast.Import):
+                top.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top.add(node.module.split(".")[0])
+        self.assertEqual(top - set(sys.stdlib_module_names) - {"svg_toolkit"}, set(),
+                         "svg_helper grew a non-stdlib module-scope import: %s"
+                         % sorted(top - set(sys.stdlib_module_names)))
+
+
 # --------------------------------------------------------------- digest ----
 
 class _FakeServer(unittest.TestCase):

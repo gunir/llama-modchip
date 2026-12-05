@@ -360,5 +360,32 @@ class LogCursorRaceTest(unittest.TestCase):
         self.assertEqual(cursor.pos, 0)
 
 
+class PrepResampleFlagTest(unittest.TestCase):
+    """--resample is a THIN wrapper: it names the helper's validated policy and
+    sets the environment the helper reads, so the bench never grows a second
+    filter table of its own."""
+
+    def test_parser_takes_every_policy_name(self):
+        ap = B.build_parser()
+        for v in ("auto", "bicubic", "bilinear", "lanczos", "nearest", "box"):
+            self.assertEqual(ap.parse_args(["--resample", v]).resample, v)
+        self.assertEqual(ap.parse_args([]).resample, "")   # empty == hands off
+
+    def test_the_validator_is_the_helpers_one(self):
+        import svg_helper
+        self.assertEqual(svg_helper._resample_name("AUTO"), "auto")
+        for bad in ("bicube", "auto2", "nn"):
+            with self.assertRaises(svg_helper.HelperError):
+                svg_helper._resample_name(bad)
+
+    def test_reproduce_command_carries_the_setting(self):
+        # the A/B is only reproducible if the recorded command line says which
+        # filter produced the rasters
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "bench_unlimited_svg.py"), encoding="utf-8").read()
+        self.assertIn('" --resample %s" % a.resample', src)
+        self.assertIn('"prep_resample"', src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
