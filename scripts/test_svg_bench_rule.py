@@ -381,8 +381,9 @@ class PrepResampleFlagTest(unittest.TestCase):
     def test_reproduce_command_carries_the_setting(self):
         # the A/B is only reproducible if the recorded command line says which
         # filter produced the rasters
-        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "bench_unlimited_svg.py"), encoding="utf-8").read()
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "bench_unlimited_svg.py"), encoding="utf-8") as fh:
+            src = fh.read()
         self.assertIn('" --resample %s" % a.resample', src)
         self.assertIn('"prep_resample"', src)
 
