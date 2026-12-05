@@ -484,6 +484,11 @@ class ImageRun:
     decode_tps: float = 0.0
     svg_bytes: int = 0
     svg_sha256: str = ""
+    #: True when the server's print_timing block was NOT seen for this request
+    #: (LogCursor.wait_for timed out). The zeros below are then "not measured",
+    #: never "measured fast" (§5 discipline; this is the row that used to be
+    #: silently written as prompt_eval_s=0.0 by the log-cursor race).
+    timings_missing: bool = False
     #: sha256 of the EXACT prepared 2048-px raster this (arm, image) sent —
     #: the fairness proof that every arm saw identical pixels (the harness
     #: prepares via the same svg_helper._prepare_raster for ALL arms; any
@@ -514,6 +519,7 @@ class ImageRun:
             "decode_tps": self.decode_tps,
             "svg_bytes": self.svg_bytes,
             "svg_sha256": self.svg_sha256,
+            "timings_missing": self.timings_missing,
             "prepared_sha256": self.prepared_sha256,
             "warnings": list(self.warnings),
             "error": self.error,
@@ -646,9 +652,11 @@ class Arm:
     def means(self) -> Dict[str, Any]:
         runs = list(self.score.values())
         n = len(runs)
+        timed = [r for r in runs if not r.timings_missing]
 
-        def _mean(key: str) -> Optional[float]:
-            vals = [getattr(r, key) for r in runs if getattr(r, key) is not None]
+        def _mean(key: str, rows: Optional[List[ImageRun]] = None) -> Optional[float]:
+            rows = runs if rows is None else rows
+            vals = [getattr(r, key) for r in rows if getattr(r, key) is not None]
             return (sum(vals) / len(vals)) if vals else None
 
         return {
@@ -661,10 +669,11 @@ class Arm:
             "mae_luma": _mean("mae_luma"),
             "gen_tokens_total": sum(int(r.gen_tokens or 0) for r in runs),
             "gen_tokens_mean": _mean("gen_tokens"),
-            "wall_s_mean": _mean("wall_s"),
+            "wall_s_mean": _mean("wall_s", timed),
             "wall_s_total": sum(float(r.wall_s or 0.0) for r in runs),
-            "prompt_eval_s_mean": _mean("prompt_eval_s"),
-            "decode_tps_mean": _mean("decode_tps"),
+            "prompt_eval_s_mean": _mean("prompt_eval_s", timed),
+            "decode_tps_mean": _mean("decode_tps", timed),
+            "n_rows_missing_timings": sum(1 for r in runs if r.timings_missing),
             "load_s": round(self.load_s, 2),
             "errors": [r.name for r in runs if r.error],
         }
@@ -783,6 +792,15 @@ class LogCursor:
     """Byte cursor into an arm's server log, so the timing of ONE image
     request can be attributed to that request."""
 
+    #: how long to wait for the print_timing block after a request returns.
+    #: MEASURED RACE: the HTTP response is flushed to the client BEFORE
+    #: server_task_result_success is appended to the log, so a take() issued
+    #: the moment generation finished can miss the whole `prompt eval time`
+    #: block (it cost the V_U/wordmark repeat-1 row its prompt_eval_s, and
+    #: wrote 0.0 as if the prompt had been free).
+    TIMING_WAIT_S = 2.0
+    TIMING_POLL_S = 0.05
+
     def __init__(self, path: str) -> None:
         self.path = path
         self.pos = 0
@@ -794,15 +812,55 @@ class LogCursor:
         except OSError:
             self.pos = 0
 
-    def take(self) -> str:
+    def _read(self) -> Tuple[str, int]:
+        """(text after the cursor, new end offset). Missing/unreadable file
+        is not an error and does not move the cursor: a log that has not been
+        created yet must not swallow the region in front of it."""
         try:
             with open(self.path, "rb") as f:
                 f.seek(self.pos)
                 data = f.read()
-                self.pos = f.tell()
+                end = f.tell()
         except OSError:
-            return ""
-        return data.decode("utf-8", "replace")
+            return "", self.pos
+        return data.decode("utf-8", "replace"), end
+
+    def take(self) -> str:
+        """Return everything written since the last take() and advance."""
+        text, end = self._read()
+        self.pos = end
+        return text
+
+    def wait_for(self, pattern, timeout_s: Optional[float] = None,
+                 poll_s: Optional[float] = None) -> Tuple[str, bool]:
+        """Poll (bounded) for `pattern` in the region after the cursor, then
+        take() it. Returns (text, found).
+
+        The cursor only moves when we return, so the poll re-reads the same
+        region instead of consuming it. `pattern` is a compiled regex (or any
+        object with .search) or a plain substring. A file that does not exist
+        yet is not an error: reset() puts the cursor at 0 and the poll keeps
+        trying for `timeout_s` (the log appears when the server starts).
+        """
+        if timeout_s is None:
+            timeout_s = self.TIMING_WAIT_S
+        if poll_s is None:
+            poll_s = self.TIMING_POLL_S
+        timeout_s, poll_s = max(0.0, float(timeout_s)), max(0.005, float(poll_s))
+        search = getattr(pattern, "search", None)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            text, end = self._read()
+            hit = bool(search(text)) if search is not None else (pattern in text)
+            if hit:
+                self.pos = end
+                return text, True
+            if time.monotonic() >= deadline:
+                # NOT found: still consume the region (the next image must not
+                # re-read this one's log lines) and let the caller record it.
+                self.pos = end
+                return text, False
+            time.sleep(poll_s)
 
 
 def parse_timings(text: str) -> Dict[str, float]:
@@ -1277,7 +1335,16 @@ def _run_arm_inner(arm: Arm, todo: List[CorpusImage], *, gate: "Gate",
                     log("%s/%s: ERROR %s" % (arm.variant, img.name, exc))
                     break
                 wall_s = time.monotonic() - t0
-                timings = parse_timings(cursor.take())
+                # the print_timing block lands in the log AFTER the response is
+                # flushed (measured race): poll briefly, and if it is still
+                # absent record the row as timings_missing rather than 0.0.
+                timing_text, timed = cursor.wait_for(_PROMPT_EVAL_RE)
+                timings = parse_timings(timing_text)
+                run.timings_missing = not timed and not timings["prompt_tokens"]
+                if run.timings_missing:
+                    log("%s/%s: no print_timing block in the log within %.1f s "
+                        "— timings recorded as MISSING, not 0"
+                        % (arm.variant, img.name, LogCursor.TIMING_WAIT_S))
                 if arm.template == "jinja" and not arm.rendered_prompt:
                     # once per arm: the ACTUAL prompt that reached the model
                     # (server /slots detokenizes the just-finished task)
@@ -2002,7 +2069,8 @@ def render_markdown(doc: Dict[str, Any]) -> str:
                          im.get("n_paths"),
                          im.get("gen_tokens"),
                          "%.1f" % float(im.get("wall_s") or 0.0),
-                         im.get("prompt_eval_s"),
+                         "**missing**" if im.get("timings_missing")
+                         else im.get("prompt_eval_s"),
                          im.get("decode_tps")])
         add(_md_table(["image", "temp", "valid_xml", "truncated", "n_image_elems",
                        "aspect_err_ink", "paths", "tokens", "wall s",
