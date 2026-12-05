@@ -33,6 +33,35 @@ source "${WORKSPACE_DIR}/host-env.sh"   # NVME, WORKSPACE_DIR, MODCHIP_SVG_DIST,
 the workspace). Recreate it if it is missing — `docs/UNLIMITED_SVG_OPTIMIZATIONS.md` §Reproduce
 lists what each variable must point at.
 
+### 0.1 What the folders hold, and what deleting each one costs
+
+23.1 GiB of *unique* data across the four (measured after de-duplication; the volume is btrfs with
+`compress=zstd`, so `df` and `du` disagree by design — trust the unique-bytes number).
+
+| bytes | what | cost of deleting |
+| --- | --- | --- |
+| 6.3 GB | `models/svg/ckpt/` — the pinned HF checkpoint | must re-download (~2 h on a bad day) to re-convert; keep |
+| 4.0 GB | `models/svg/*.gguf` — our Q8_0 + 2048 mmproj | rebuild: ~10 min. **These same bytes are also at `modchip-workspace/models/svg/` as hardlinks, not copies** (see the installer note below) |
+| 5.9 GB | `models/svg/upstream/` — upstream's Q8_0 + MaxQ + mmproj (the V_U/V_UM arms) | the arms stop working. If WHAT_NEXT §3 retires V_U, their 2.9 GB Q8_0 is the first thing to drop (their default MaxQ preset is the baseline that matters) |
+| 3.7 GB | `models/svg/ref/` — markldn's channel | the converter's tensor-parity gate and the retired V_B arm |
+| 0.8 GB | `models/svg/oracle/` — position-table oracle | the bit-exactness check in `convert_unlimited_svg.py` |
+| 2.6 GB | `modchip-build/` — llama.cpp clones + cmake build dirs + `venv-convert` (has **cmake**, **ninja**, torch: the converter imports it lazily for the interpolation helpers) | cold rebuild ~20 min, plus reinstalling cmake/ninja (they are **not** system-wide on this box) |
+| 13 MB | `modchip-wt-svg/` — the git worktree (branch `unlimited-svg`) | nothing: `git worktree add` again |
+
+Two permanent-looking wastes that are now gone, so nobody re-does them:
+
+- **The runtime model copy.** `install_local()` used to `cp` 3.8 GB from `models/svg/` into
+  `WORKSPACE_DIR/models/svg/`. Both live on one filesystem, so the runtime path is now a **hardlink**
+  to the same inode (`--copy` forces a real copy, e.g. before moving a workspace between volumes).
+  The unlink-before-link is deliberate: `cp -f A B` where `B` is a hardlink of `A` is GNU cp's
+  "are the same file" case, and a rebuilt artefact must get a fresh inode, never an in-place write.
+- **`Unlimited-SVG-f32.gguf` (11 GB).** The pipeline's documented intermediate, left behind by a
+  re-run. If you re-run `build_unlimited_svg_gguf.sh`, expect it to reappear: delete it after, or
+  teach the script a `--keep-f32` flag (default off) — small, worth doing next time you are in there.
+
+Still reclaimable if the volume gets tight, in order: upstream's Q8_0 (2.9 GB, only V_U needs it),
+`ref/` (3.7 GB, only the parity gate), `ckpt/` (6.3 GB, re-downloadable).
+
 ---
 
 ## 1. Memory: get under 10 GiB
