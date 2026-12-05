@@ -1197,6 +1197,22 @@ def _prepare_raster(path: str, *, work_dir: str,
         see the ``prepared_sha256`` fairness rows), the SCORE benefit did not
         survive pairing.  So ``auto`` ships as an option, not as the default.
 
+      * the decisive paired re-test (gate-v2 corpus2, pixel subset only,
+        4 images x 3 repeats x {V_A, V_U, V_UM}, ``--resample auto``, stored
+        under ``${MODCHIP_SVG_DIST}/bench/pixelauto``): the hypothesis that
+        NEAREST preparation removes OUR pixel-art disadvantage FAILED.  The
+        V_A - V_U paired median-iou delta crossed to >= 0 on 1 of 4 images
+        (pixelated_icon 0.0000; pixel_icon_64 improved -0.213 -> -0.132 but
+        stayed negative; pixel_icon_32 -0.054 -> -0.101; pixel_icon_16 flipped
+        +0.062 -> -0.067), the auto-run paired mean vs V_U was -0.075 with
+        0/4 wins, and the filter did not spare the opponent either: under
+        auto V_U itself gained where V_A lost (pixel_icon_16: V_A -0.075 vs
+        V_U +0.053 versus the bicubic run).  The pixel-art loss is therefore
+        a REAL cost of the 2048 single-view design (the upstream 640-px tiles
+        still win pixel art even when NEAREST removes every interpolation
+        ramp we add), not a prepare-step artefact; ``bicubic`` stays the
+        shipping default.
+
     What ``auto`` does when asked: ``detect_block_grid`` on the source, NEAREST
     for a source that is provably on a block grid (where NEAREST reproduces the
     artist's pixels instead of inventing ramps), BICUBIC — untouched vendor
