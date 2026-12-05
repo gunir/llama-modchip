@@ -17,3 +17,6 @@ __pycache__/
 # Nix build symlinks (flake.nix)
 result
 result-*
+
+# Ignore scratch
+.scratch/
