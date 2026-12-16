@@ -1,6 +1,348 @@
-# Release Notes — `llama-modchip` (`v3.3.0`)
+# Release Notes - llama-modchip (v4.1.0)
 
 > **Quick Links:** [Overview (`README.md`)](README.md) · [LUT-VQ3-64 & MaxQ-v4 Quality Gate (`benchmarks/QUALITY_GATE_VQ3_64.md`)](benchmarks/QUALITY_GATE_VQ3_64.md) · [Technical Architecture (`ARCHITECTURE.md`)](ARCHITECTURE.md) · [Windows Port & Hybrid Pack (`windows/README.md`)](windows/README.md) · [Fractal-MoE Quality Gate (`benchmarks/FRACTAL_MOE_QUALITY_GATE.md`)](benchmarks/FRACTAL_MOE_QUALITY_GATE.md) · [`RouteCrack 2.0` Techniques (`speculative/ROUTECRACK_TECHNIQUES.md`)](speculative/ROUTECRACK_TECHNIQUES.md) · [Engineering FAQ (`FAQ.md`)](FAQ.md)
+
+---
+
+## v4.1.0 - L3-Resident `SF1Bit-OCB` (`M=1024`), Page-Cache Release, Fused `KDA` Replay, Opt-In Zero-Disk FFN Slimming (`MODCHIP_SLIM_TRUNK=1|2`) & EvoESAP Per-Layer `expert_count`
+
+> **Verified Pure-CPU Breakthroughs (`Ryzen 9 9955HX`, 16C Zen 5, `2x32 MiB` CCD L3, 74 GiB RAM, 0 GPU, `Swap = 0 B`, `GLM-5.3-Flash 194.2B` 70.38 GiB, [`JSON`](benchmarks/results/v410_l3_ocb_slim_trunk.json)):**
+> - **Pure Default Engine (`MODCHIP_SLIM_TRUNK=0`, zero weight changes, 6-arm A-B-A, `42/42 PASS`):** `5p` mixed reasoning/coding jumps from `8.21` to **`9.01 tok/s`** (**`+9.8%`**), weighted decode (`wTG`) climbs from `9.41` to **`9.88 tok/s`** (`+5.0%`), wall-clock drops `226.47s -> 219.80s` (`-6.67s`), and major disk page faults drop **`76,470 -> 23,815` (`-68.9%`)**.
+> - **Opt-In Speed Mode (`MODCHIP_SLIM_TRUNK=1`: on-load FFN `IQ4_NL` + `indexer.*` `Q8_0`, `-832 MB/tok`, `0 B` extra disk, `7/7 PASS`):** **`12.09 tok/s`** coding/JSON (`12.61` W2 JSON vs `11.61` `v4.0.1`, `+8.6%`), **`9.96 wTG`** (`+6.1%` vs `v4.0.1` `9.39`, `+1.2%` vs lossless `slim0` `9.84`), and **`208.06 s`** total wall-clock (`-9.1%` / `-20.80 s` vs `v4.0.1`'s `228.86 s`, reflecting `+6.1%` decode throughput plus `-3.0%` shorter lossy completion length: `1,727` vs `1,780` tokens).
+> - **Opt-In Ultra-Safe `Q5_K` Mode (`MODCHIP_SLIM_TRUNK=2`: on-load FFN `Q5_K`, `-566 MB/tok`, `0 B` extra disk, `7/7 PASS`):** **`9.98 wTG`** (`+6.3%`, `1,892` tokens vs `1,780` `v4.0.1`), **`12.83 tok/s`** W2 JSON (**`+10.5%`** vs `11.61`), and **`77.6%`** `RouteCrack 2.0` MTP acceptance (beating `v4.0.1`'s `77.3%`).
+> - **Hostile Pre-Release Systems Audit (`GO`):** Fixed Windows MSVC C11 `<stdatomic.h>` & ARM64 prefetch portability, `SF1Bit-OCB` `int16_t` wide-`M` overflow guard, balanced thread-range tile partitioning, OOM cleanup & `NaN` score filtering, `MODCHIP_SLIM_TRUNK` RAII thread join & `CPU_REPACK`/GPU-offload isolation, and per-layer `n_expert_used(il)` semantics (`162/162` `test-llama-archs`, `5040/5040` `test-backend-ops` incl. `98/98` `GATED_DELTA_NET`, `ASan+UBSan` multi-ISA bit-exact parity).
+
+### What's New in v4.1.0
+
+1. **L3-Resident Outlier-Channel Bitplane `SF1Bit-OCB` (`M=1024`, `ggml/src/ggml-cpu/sf1bit_lmhead.h`):**
+   - Automatically activates when full 1-bit vocab bitmasks exceed `64 MiB` (`D >= 3072`, e.g. `GLM-5.3` `75.6 MiB` or `DeepSeek-V4` `139 MiB`; override via `MODCHIP_SF1BIT_OCB_M`). Transposes sign bits to channel-major layout and dynamically screens only the top-`1024` channels of `|h|` per token, cutting active working set **`4x` to `18.9 MiB` (`9.5 MiB/CCD`)** so it stays `100%` L3-resident (`0.432 ms` vs `2.259 ms` = `5.2x` faster Stage 1, `100.0%` Top-1/Top-5, `99.28%` retained probability mass vs `99.21%` legacy full-4096 `K=256`).
+   - Verified bit-exact across `AVX-512BW`, `AVX2`, and `Scalar` under `ASan+UBSan` (`HASH_B1=2d8fb1c54f4e4295 HASH_B5=062cce5398e79790`), with exact balanced range partitioning across threads, overflow-proof adaptive `int16_t` scaling, OOM slot cleanup, and `NaN` score filtering.
+2. **Linux Repack/Copy Page-Cache Release (`MODCHIP_REPACK_RELEASE_MMAP=1` default, `src/llama-model-loader.cpp`) & `MAP_SHARED` `'s'` Guard (`src/modchip-sparse-down.h`):**
+   - Calls `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` on dead pre-copy file-backed mmap pages (`>= 64 KiB`, skipped under `--no-mmap`, `--check-tensors`, and `--mlock`) so tight-RAM hosts do not evict cold mmap MoE experts — slashing `MAJFLT` by **`-68.9%`** (`76,470 -> 23,815`) on 70.38 GiB `GLM-5.3` in 74 GiB RAM. Set `MODCHIP_REPACK_RELEASE_MMAP=0` to keep pages warm in OS page cache for multi-instance hosts.
+3. **Fused AVX-512 `S_v=128` `src_pk` KDA Replay (`ggml/src/ggml-cpu/ops.cpp`):**
+   - Fuses recurrent KDA state decay, key-dot, delta update, and outer-product replay into a single 8-`zmm` pass for `head_size=128` (`98/98` `test-backend-ops -b CPU -o GATED_DELTA_NET` PASS).
+4. **Opt-In Zero-Disk On-Load FFN Trunk Slimming (`MODCHIP_SLIM_TRUNK=0|1|2`, default `0`, `src/llama-model-loader.cpp`):**
+   - Opt-in lossy on-load re-quantization strictly limited to host/CPU-repacked `blk.0..n_layer-1` shared experts (`ffn_*_shexp`) and MoE leading dense `L0-2` FFN weights (`mode=1`: `IQ4_NL` + `indexer.*` `Q8_0`; `mode=2`: `Q5_K`), strictly protecting `hc_*`, `ssm_*`, `attn_k_b/v_b`, `blk >= n_layer()` MTP, `token_embd`, `output.weight`, reshaped tensors, and all GPU-offloaded (`-ngl` / `-ot`) buffers.
+5. **Per-Layer `expert_count` Array Support for EvoESAP Non-Uniform MoE (`src/llama-hparams.{h,cpp}`, `src/llama-model.cpp`, `src/models/glm5-next.cpp`, `src/llama-model-saver.cpp`):**
+   - Supports optional GGUF `UINT32` array metadata for `*.expert_count` alongside full scalar backward compatibility, enabling EvoESAP non-uniform per-layer expert allocation in `glm5-next` (note: `--moe-random-routing` debug flag only randomizes layers matching `n_expert_max`).
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v4.1.0 SHA256SUMS)
+Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0 %zmm` in `-avx2`, `0 vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, `162/162` `test-llama-archs` PASS, `5040/5040` `test-backend-ops` PASS):
+- 8a2850eb35f2bf5204d6fcf45929f4d489d52bfac35fed33234c16add2ff8e18  llama-modchip-v4.1.0.patch
+- 71e9a5fc868811feead5796a2385afed39d3f50485bbae258299f8e9dd8ca889  llama-server-modchip-linux-x86_64-avx512
+- 1fc7be19459d23e164ac3aa2f7b130d3230e75f462a5454ef21ccf9ee95e06ce  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- 6f2be6cf97a70c59534d897f3a12f921f788af401ca67c3dde234b75fc2d1fd1  llama-cli-modchip-linux-x86_64-avx512
+- 96e377f49c2ce496dd072c2df23a8bec9799e16d0f1562f728a7f15928c8e237  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- 4997f06245729851bbd2a3617dd943bd9616587adca853bf0e2a27cf972950af  llama-bench-modchip-linux-x86_64-avx512
+- 31fbc81a72a1820aad6fecd0b5e7cc0ffceb788ba443f11e5f151eba9419e40e  llama-bench-modchip-linux-x86_64-avx2
+- 0afafc35cb132eea0ca2a39770da97e9687ae135fc77d2afa101a486c8930970  llama-perplexity-modchip-linux-x86_64-avx512
+- 610579807fa0d0f4f46830bcb620a32ced3cf0d015cfaf09e7344104e274e099  llama-perplexity-modchip-linux-x86_64-avx2
+- c02e8cbdc9717abf9f7a8c0f7f12d582bb915bd26d80ce9c6121df0f22afe908  llama-quantize-modchip-linux-x86_64-avx512
+- d036405744354e541efa344ba682605043e205393399b9ff638e8bea64705833  llama-quantize-modchip-linux-x86_64-avx2
+- 514d7ae7e485c891b3298730aac9e3a9b2e43e094f75ea6293f325f7da78a216  llama-modchip-v4.1.0-linux-x86_64.tar.gz
+
+---
+
+## v4.0.1 - Adversarial Audit Safety & Portability Hotfix (`nth > 42` Alignment, `--no-mmap` Guard, Windows MSVC/MinGW & `GGML_BACKEND_DL`)
+
+> **Recommended drop-in upgrade over `v4.0.0`:** Fixes four edge-case hazards uncovered by our post-release adversarial code audit of `v4.0.0` (zero performance change on 16-core Linux mmap workstations; eliminates silent corruption on >42-thread EPYC/Threadripper CPUs and `--no-mmap` fallback paths, plus fixes Windows MSVC/MinGW source builds and dynamic-backend `GGML_BACKEND_DL=ON` linkage).
+
+### What's Fixed in v4.0.1
+
+1. **High-Thread-Count Tile Alignment Fix (`src/modchip-sparse-down.h`):**
+   - Previously, `sparse_down_op` and `sparse_dense_down_op` dropped the per-thread column tile from `64` to `16` whenever `nth > ceil(n_embd / 64)` (e.g. 64–128 core EPYC / Threadripper CPUs or small hidden sizes). Because `Q4_32` and `Q8_64` SIMD loops assume 64-element scale/nibble alignment (`c0 % 64 == 0`), a `16`-element slice start could misalign scale indices and nibble offsets.
+   - `v4.0.1` enforces `tile = 64` unconditionally, verified `0.0` max abs error (`max_err = 0.0`) across `nth ∈ {1, 2, 15, 16, 43, 64, 128}` on both `AVX2` and `AVX-512` with `ASan+UBSan` across `q4_32`, `q8_64`, and `fp16` (`n_embd = 2688` and non-64-multiple `n_embd = 300`).
+2. **Strict File-Backed Read-Only `mmap` Guard Before `madvise(MADV_DONTNEED)` (`src/modchip-sparse-down.h`):**
+   - On Linux, `madvise(MADV_DONTNEED)` safely drops clean page-cache pages on file-backed `MAP_PRIVATE` mappings, but **zeroes** anonymous memory (e.g. `--no-mmap`). If a later fallback (such as a LoRA hot-swap) read original `down_w` under `--no-mmap`, zeroed pages could silently corrupt outputs.
+   - `v4.0.1` verifies via `/proc/self/maps` that `[p0, p1)` lies strictly inside a read-only private file-backed mapping (`r--p`, `inode > 0`, path starting with `/`) before issuing `MADV_DONTNEED`; anonymous heap and `MAP_ANONYMOUS` buffers are never touched (`0 B` released, verified under `ASan+UBSan`).
+3. **Windows MSVC / MinGW Portability & `GGML_TYPE_F32` `W_down` Support (`src/modchip-sparse-down.h`, `src/modchip-sparse-up.h`):**
+   - Replaces raw `posix_memalign` / `std::free` in `modchip-sparse-down.h` with portable `_aligned_malloc` / `_aligned_free` on `_WIN32` (`posix_memalign` / `std::free` on POSIX), replaces GCC-only `__restrict__` with `GGML_RESTRICT` across both headers for MSVC compatibility, and adds direct `GGML_TYPE_F32` row copy support in `modchip-sparse-down.h`.
+4. **`GGML_BACKEND_DL=ON` Dynamic Linkage & Block-Size Divisibility Guard (`src/modchip-sparse-up.h`):**
+   - Uses `dlsym(RTLD_DEFAULT, "ggml_get_type_traits_cpu")` (`GetProcAddress` on Windows) when `GGML_BACKEND_DL` is defined so shared/dynamic-backend builds link cleanly, enforces explicit `(D % ggml_blck_size(type)) == 0 && (D % ggml_blck_size(vec_dot_type)) == 0` checks (safe for `Q8_K` / K-quants), and clarifies stderr telemetry (`kept | screened`) to reflect residual-calibrated statistical screening honestly.
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v4.0.1 SHA256SUMS)
+Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0 %zmm` in `-avx2`, `0 vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, `162/162` `test-llama-archs` PASS, `4942/4942` `test-backend-ops` PASS):
+- 6379a3324382d40f6753ee3da216234c2cb5d4e5241392dbeff50f93d2829fa0  llama-modchip-v4.0.1.patch
+- 32191f113b2f875d46e4088c43563194e40fe75822a3f26b7f4b5c7c217568b6  llama-server-modchip-linux-x86_64-avx512
+- b75e6202ab1395d9acb99f71e51bf8840fa6c63409dea17c692ff399d7b86f8f  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- f4b2f5feba4ca80b9d3fd45949d90c0e51d5a53eb189ca8b029c44e36a1f3968  llama-cli-modchip-linux-x86_64-avx512
+- ec9a5d34fe0e9308a1e6c2d748360a848e21bf0d00286058c5ded031d22e49bf  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- ad63287f5bb781c8a4f0db3a43d506db946532322b3e3bb4057989d5c297ba7b  llama-bench-modchip-linux-x86_64-avx512
+- 8f372c7921650dd99a6c70b493f87b0995757a0bf9eaecdf490f26fea5e2eb3a  llama-bench-modchip-linux-x86_64-avx2
+- 0ca78e483d1a696dfcc470a790a9f3f490e8bc7b52e536cce98852f73477d725  llama-perplexity-modchip-linux-x86_64-avx512
+- bdc1735d823dda008d7a44866caeff39434137ff09f42e3017a682be22d07744  llama-perplexity-modchip-linux-x86_64-avx2
+- ef35063daa01aa06dcf28fda848842622f82db7c4826e239e64d12a9be931795  llama-quantize-modchip-linux-x86_64-avx512
+- c26b43621db1e151a5acfdac4a90b2be9065eeabe43b11999a38ba348ad3bbce  llama-quantize-modchip-linux-x86_64-avx2
+- 6395e1b7c865e0d984eb7aa8fb5c49aa7cbba31e4640fb1f361948e34a9c705f  llama-modchip-v4.0.1-linux-x86_64.tar.gz
+
+---
+
+## v4.0.0 - Physical DDR5 Weight-Elimination Engine (`--sparse-relu2`, Smart-L3 `B==1` NTA Default & Hardened `--sf1bit-lmhead`)
+
+> **Verified Pure-CPU Breakthroughs (`Ryzen 9 9955HX`, 16C Zen 5, 0 GPU, `Swap = 0 B`):**
+> - **`Nemotron-24B REAP96` (Original untouched 14 GB GGUF, zero re-quantization):** `17.45` -> **`25.47 tok/s`** (**`+46.0%`**, real wall-clock **`-29.8%`**: `22.89s -> 16.08s`, live `B=1` 131K-vocab `PPL +0.715%`, `0` NaN).
+> - **`Nemotron-24B REAP96` (`Slim-V4`, Mamba2+Attn `IQ4_NL`, `Up/Down ShExp Q8_0` & `NVFP4 Exps` untouched):** `17.45` -> **`33.73 tok/s`** (**`+93.3% / 1.93×`**, `pp=200.7 tok/s` `+49.3%`, real wall-clock **`-45.2%`**: `22.89s -> 12.55s`, `16.32 GB` RSS, `0 B` swap).
+> - **`Qwen4-35B-A3B Q8-Smart` (`36 GB` + `10.8 GB` Engram, 8-arm A-B-A, `56/56 PASS`, `0.08%` drift):** **`25.95 tok/s`** weighted decode and **`33.77 tok/s`** agentic coding/JSON (`+17.1%` vs `N=3`, peaking at **`35.12 tok/s`** JSON) with `v4.0.0`'s Smart-L3 `B==1` NTA default protecting the `64.56 MB` `SF1Bit` sign table inside Zen 5's `64 MiB` L3.
+> - **`GLM-5.3-Flash 194B` (`71 GB`, `9.75 GB/tok`, `35/35 PASS`, `0 B` swap):** **`9.41 tok/s`** weighted decode and **`11.43 tok/s`** coding/JSON (**`+10.0%`**, **`-10.0s`** real wall-clock `236.8s -> 226.8s`), beating both `v3.5.0`'s old aggressive NTA (`230.3s`) and NTA-off (`230.0s`).
+> - **Raw Certified Benchmark JSON:** [`benchmarks/results/v400_ddr5_weight_elimination.json`](benchmarks/results/v400_ddr5_weight_elimination.json)
+
+### What's New in v4.0.0
+
+1. **Live 2-Stage 1-Bit `W_up` Screening + Fused `ReLU`/`ReLU^2` Kernel (`--sparse-relu2 full`, `src/modchip-sparse-up.h`)**
+   - Eliminates **67.8%** of MoE `ffn_up_exps` rows and **61.2%** of shared-expert `ffn_up_shexp` rows **before** fetching quantized `W_up` from DDR5 — with zero training, zero calibration, and zero re-quantization of `W_up`.
+   - **Stage 1 (overflow-proof AVX-512BW / AVX2 1-bit sign scan):** Builds a compact 1-bit sign bitmask + exact residual ratio (`rho_1 / a_1`, `336 B/row` vs `1,512 B` `NVFP4` or `2,856 B` `Q8_0`) once lazily on first decode, then scans rows at 32 weights/instruction (`_mm512_mask_add_epi16` flushed every 64 words via `_mm512_madd_epi16` -> mathematically overflow-proof for any hidden dimension `D`, plus AVX2 `vpshufb` and portable scalar fallbacks).
+   - **Stage 2 (exact native `vec_dot` + fused activation):** Runs stock `ggml_get_type_traits_cpu(type)->vec_dot` strictly on surviving rows with 2-row-ahead smart prefetch (`NTA` for `B==1`, `T0` for `B>=2`), applies exact `NVFP4`/`FP8` weight scales, and fuses `ReLU`/`ReLU^2` directly into `dst` (eliminating two intermediate graph nodes and DDR5 round-trips).
+   - **Verified Live `B=1` 131K-Vocab Fidelity (`806` decode positions, `0` NaN):** At default `alpha=1.0`, `W_up` screening alone achieves **`PPL 3.6250 (-0.382%` better than stock `3.6389`!)**, `Med_KLD = 0.001483`, `95.29%` Top-1 match; at `alpha=1.5`, `PPL 3.6409 (+0.057%)`, `Med_KLD = 0.001105`, `95.78%` Top-1 match. Automatically restricts itself to decode batches (`1 <= B <= 4`, configurable via `MODCHIP_SPARSE_UP_MAX_B`), leaving prefill GEMMs untouched.
+2. **Zero-RAM-Bloat Exact-Zero `W_down^T` Column-Major Sparse AXPY (`--sparse-relu2 down|full`, `src/modchip-sparse-down.h`)**
+   - Exploits exact literal zeros (`a == 0.0f`) after `ReLU` / `ReLU^2` (**90.95%** of routed MoE neurons and **85.81%** of shared-expert neurons on `Nemotron-24B`), converting row-major `W_down` into column-major `Q4_32` (default, `0.5625 B/wt` matching `NVFP4`), `Q8_64`, or lossless `FP16` (`MODCHIP_SPARSE_DOWN_FMT`) and streaming ONLY the ~9% non-zero columns via AVX-512 / AVX2 AXPY.
+   - **Zero RAM Bloat (`madvise(MADV_DONTNEED)`):** Immediately releases strictly interior 4 KB mmap pages of the original row-major `down_w` tensors after building the transposed index (**`6.00 GiB` freed on 24B**, leaving only `+0.58 GiB` net RSS overhead!). Includes explicit `CPU_REPACK` buffer guards (preventing interleaved-block corruption) and model-scoped `llama_model::~llama_model()` cleanup (zero leak, zero stale pointer reuse).
+3. **Smart L3 Non-Temporal Streaming Default (`--nt-stream-max-b 1`, `ggml/src/ggml-cpu/ggml-cpu.c`)**
+   - Tightens the default `LLAMA_NT_STREAM_MAX_B` threshold from `4`/`8` (`v3.5.0`) to **`1`** (`v4.0.0`).
+   - Non-temporal streaming (`_MM_HINT_NTA`) now fires strictly on single-token (`B == 1`) decode and MTP drafts — keeping Zen 5's `64 MiB` L3 cache clean for `SF1Bit` sign tables (`64.56 MB` Qwen4 / `79.92 MB` GLM-5.3), KV cache, and recurrent SSM/GDN states — while unlocking L2/L3 shared-weight reuse across `B >= 2` speculative verification batches.
+   - Proven on both `GLM-5.3-Flash 194B` (`226.8s` vs `230.3s` old NTA vs `230.0s` NTA-off) and `Qwen4-35B-A3B Q8-Smart` (`89.1s` vs `89.5s` NTA-off, `5p 21.67` vs `21.46`). Override anytime via `--nt-stream-max-b N` or `LLAMA_NT_STREAM_MAX_B=N`.
+4. **Hardened `SF1Bit` LM-Head Concurrency & OOM Safety (`ggml/src/ggml-cpu/sf1bit_lmhead.h`)**
+   - Replaces in-place `thr_cands` and `src1_q` reallocations with atomic allocate-first swap (preserving prior buffers & capacities intact on OOM instead of leaving null pointers under `ready == 1`), and adds an explicit `src1->nb[0] == sizeof(float)` contiguity guard.
+5. **First-Class CLI Flags (`common/arg.cpp`)**
+   - `--sparse-relu2 off|down|full` (env `MODCHIP_SPARSE_RELU2`): default `off` (`0 B` RAM, zero overhead on non-ReLU models like Qwen4/GLM-5.3); `down` enables zero-RAM-bloat `W_down^T` sparse AXPY; `full` enables both 1-bit `W_up` screening and `W_down^T` sparse AXPY.
+   - `--nt-stream-max-b N` (env `LLAMA_NT_STREAM_MAX_B`, default `1`): controls the Smart-L3 non-temporal weight streaming batch ceiling.
+
+### Verified Benchmarks (`Ryzen 9 9955HX`, 16C Zen 5, 0 GPU, `Swap = 0 B`)
+
+#### A. `Nemotron-24B REAP96` (`ReLU^2` MoE) — Live Speed, Real Wall-Clock & Exact `B=1` 131K-Vocab KLD
+
+| Configuration | Model | `tg tok/s` (`Δ`) | `pp tok/s` | Fixed Wall (`Δ`) | RSS | Live `B=1` PPL (`Δ`) | `Med_KLD` (`Top-1`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `O1_ORIG_STOCK` | Orig 14 GB | `17.45` (`+0.0%`) | `134.4` | `22.89s` (`+0.0%`) | `14.26 GB` | `3.6389` (`+0.000%`) | `0.000000` (`100.0%`) |
+| `O2_ORIG_DOWN_Q4` (`--sparse-relu2 down`) | Orig 14 GB | `20.76` (`+19.0%`) | `180.4` | `18.80s` (`-17.9%`) | `14.84 GB` | `3.6667` (`+0.765%`) | `0.003431` (`93.30%`) |
+| `O3_ORIG_UP_DOWN_10` (`--sparse-relu2 full`) | Orig 14 GB | `22.37` (`+28.2%`) | `180.6` | `17.70s` (`-22.7%`) | `16.22 GB` | `3.6649` (`+0.715%`) | `0.003756` (`93.18%`) |
+| **`O4_ORIG_V400_A10`** (`full + --sf1bit-lmhead both`) | **Orig 14 GB (zero requant!)** | **`25.47` (`+46.0%`)** | **`174.2`** | **`16.08s` (`-29.8%`)** | **`16.28 GB`** | **`3.6649` (`+0.715%`)** | **`0.003756` (`93.18%`)** |
+| `O5_ORIG_V400_A15` (`full alpha=1.5 + sf1bit`) | Orig 14 GB | `24.62` (`+41.1%`) | `177.6` | `16.45s` (`-28.1%`) | `16.24 GB` | `3.6409*` (`+0.057%` up) | `0.001105*` (`95.78%` up) |
+| `S1_SLIM_STOCK` | Slim-V4 (`Mamba2+Attn IQ4_NL`) | `20.75` (`+18.9%`) | `136.8` | `19.91s` (`-13.0%`) | `14.32 GB` | - | - |
+| `S2_SLIM_DOWN_SF1` (`down + sf1bit`) | Slim-V4 | `30.27` (`+73.5%`) | `202.3` | `13.60s` (`-40.6%`) | `14.88 GB` | - | - |
+| **`S3_SLIM_V400_A10`** (`full + sf1bit`) | **Slim-V4 + Full v4.0** | **`33.73` (`+93.3% / 1.93×`)** | **`200.7`** | **`12.55s` (`-45.2%`)** | **`16.32 GB`** | **`3.6885` (`+1.363%`)** | **`0.004974` (`92.06%`)** |
+
+#### B. `Qwen4-35B-A3B Q8-Smart` (`36 GB` + `10.8 GB` Engram, `56/56 PASS`, `0.08%` A-B-A Drift) & `GLM-5.3-Flash 194B` (`35/35 PASS`)
+
+| Model & Arm | `N_max` | NTA Policy | `5p` General | `2w` Coding/JSON | Weighted `TG` | Real Total Wall | Pass / Swap |
+|---|---:|---|---:|---:|---:|---:|---|
+| `Qwen4 Q8-Smart` (`Q0/Q7` A-B-A anchor) | `3` | `v4.0` Smart-L3 (`B==1`) | `22.59 t/s` | `28.84 t/s` | `25.21 t/s` | `88.95s` | `14/14`, `0 B` |
+| `Qwen4 Q8-Smart` (`Q2` balanced) | `5` | `v4.0` Smart-L3 (`B==1`) | `21.71 t/s` | `31.62 t/s` (`+9.6%`) | `25.54 t/s` | **`88.1s`** | `7/7`, `0 B` |
+| **`Qwen4 Q8-Smart`** (`Q4` coding peak) | **`8`** | **`v4.0` Smart-L3 (`B==1`)** | `21.67 t/s` | **`33.77 t/s` (`+17.1%`)** | **`25.95 t/s`** | `89.1s` (`35.12` JSON) | **`7/7`, `0 B`** |
+| `Qwen4 Q8-Smart` (`Q6` NTA disabled) | `8` | NTA off (`0`) | `21.46 t/s` | `33.84 t/s` | `25.84 t/s` | `89.5s` | `7/7`, `0 B` |
+| `GLM-5.3 194B` (`A1/A2` `v3.5` baseline) | `5` | `v3.5` old (`MAX_B=4/8`) | `8.45 t/s` | `10.39 t/s` | `9.22 t/s` | `236.8s` | `14/14`, `0 B` |
+| `GLM-5.3 194B` (`B1` old NTA) | `8` | `v3.5` old (`MAX_B=4/8`) | `8.02 t/s` | `11.33 t/s` | `9.33 t/s` | `230.3s` (`-6.5s`) | `7/7`, `0 B` |
+| `GLM-5.3 194B` (`B3` NTA off) | `8` | NTA off (`0`) | `7.97 t/s` | `11.36 t/s` | `9.31 t/s` | `230.0s` (`-6.8s`) | `7/7`, `0 B` |
+| **`GLM-5.3 194B`** (`B2` **`v4.0` default!**) | **`8`** | **`v4.0` Smart-L3 (`B==1`)** | **`8.26 t/s`** | **`11.43 t/s` (`+10.0%`)** | **`9.41 t/s`** | **`226.8s` (`-10.0s`!)** | **`7/7`, `0 B`** |
+
+### Quick Start (`v4.0.0` Physical DDR5 Elimination + `SF1Bit` + `RouteCrack 2.0`)
+
+```bash
+# ReLU^2 MoE (e.g. Nemotron-24B/30B — +46% on untouched GGUF, +93% on Slim-V4):
+MODCHIP_PIN_CORES=1 ./llama-server-modchip-linux-x86_64-avx512 \
+  -m nemotron-24b-reap96.gguf -c 16384 -t 15 -tb 15 --poll 0 --poll-batch 0 \
+  --sparse-relu2 full --sf1bit-lmhead both --jinja
+
+# Qwen4-35B-A3B Monza RS v3 Q8-Smart (Smart-L3 B==1 NTA is ON by default in v4.0.0!):
+MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_64-avx512 \
+  -m Synchopate-Qwen4-35B-A3B-Monza-RS-v3-Q8-Smart-NoEngram.gguf \
+  --ple Qwen4-35B-A3B-engram-MXFP4.gguf \
+  -c 65536 --cache-ram 0 -t 15 -tb 15 --poll 0 --poll-batch 0 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 \
+  --spec-type routecrack2 --spec-draft-n-max 5 --sf1bit-lmhead both --jinja
+
+# GLM-5.3-Flash 194B (Smart-L3 B==1 NTA default -> 9.41 wTG / 11.43 coding t/s, -10.0s wall-clock):
+MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_64-avx512 \
+  -m GLM-5.3-Flash.gguf -c 32768 --cache-ram 0 -t 15 -tb 15 --poll 0 --poll-batch 0 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 \
+  --spec-type routecrack2 --spec-draft-n-max 8 --sf1bit-lmhead both --jinja
+```
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v4.0.0 SHA256SUMS)
+Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0 %zmm` in `-avx2`, `0 vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, `162/162` `test-llama-archs` PASS, `4942/4942` `test-backend-ops` PASS):
+- 5528fa764895418da35c6fad924f6362f0ddf98e5d45bcbf8eea993eee11e3f5  llama-modchip-v4.0.patch
+- 1e480b114c832d6f53d97e971731c6edea6514a1ea40284392b9a4e428d7226d  llama-server-modchip-linux-x86_64-avx512
+- f256049d066ce29b3c53faa1f2e7e8d23a23e47f3b8569bf70d4e5017a8976a2  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- 2381cd62fe35be6ae8cae728543c982adafb15b96dd6583cdb5161d8411fea70  llama-cli-modchip-linux-x86_64-avx512
+- 2e6079eeade289768d931451d0f4da8dd4ed2ce20ee33f37523382ac4e90276b  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- 98cd99375ee9af008c414c35090ec9ccabec0541e44c29840c7fedd1f572002c  llama-bench-modchip-linux-x86_64-avx512
+- eefe54c4ddaace48b682ffcf77a1de562e2c2cc1a988f2722f62cceefdc1a231  llama-bench-modchip-linux-x86_64-avx2
+- f204c9675f0915f7127d3079d0c677455eb4744ba9f16d3f0f9bedd87ab0c50b  llama-perplexity-modchip-linux-x86_64-avx512
+- fd7e5a7dd12f801a2bba6c14885466649be5258de1a7f47440f9e5c3a74bf55e  llama-perplexity-modchip-linux-x86_64-avx2
+- cfb06675e7acd2d48f819cbb849750132a46b5818cf4de8a8dcf2d3aaf079878  llama-quantize-modchip-linux-x86_64-avx512
+- b0dc95562ee318252be3caf10251951487e30e333ecb35e00310ee08d708c724  llama-quantize-modchip-linux-x86_64-avx2
+- dcc8c96709ea0d1d54a892c1e690973ded886b8348de52ab7fe81ab3286f7836  llama-modchip-v4.0.0-linux-x86_64.tar.gz
+
+---
+
+## v3.5.0 - Universal Stockfish 2-Stage 1-Bit Sign-Screen LM Head (`--sf1bit-lmhead`) & Adaptive `RouteCrack 2.0` + Stockfish-PVS Stem
+
+> **Verified Pure-CPU Peak Throughput (`Ryzen 9 9955HX`, 0 GPU):** `Qwen4-35B-A3B-MaxQ-16GB` **`44.02 tok/s`** (`+49.0%` vs `v3.4.0` `29.54`, `52.40` Python) and **`46.74 tok/s`** (`52.61` LRU, `5/5 PASS`) with `--sealkv k4v2`; `AVX2` build **`38.01 tok/s`** (`+19.3%`, `0` `%zmm`); `Qwen4-35B-A3B-Q8-Smart` **`23.29 tok/s`** (`+22.3%` vs `19.04`, `5/5 PASS`); `GLM-5.3-Flash` (`194.2B` GGUF, `0 B` swap) **`8.07 tok/s`** (`+18.2%` vs `6.83`, `8.03` warm 5-probe A-B-A mean, `8.15` peak, `5/5 PASS`).
+> **Raw Certified Benchmark JSON:** [`benchmarks/results/qwen4_glm53_sf1bit_v35.json`](benchmarks/results/qwen4_glm53_sf1bit_v35.json)
+
+### What's New in v3.5.0
+
+1. **Universal Stockfish 2-Stage 1-Bit Sign-Screen LM Head (`--sf1bit-lmhead off|mtp|both`, `ggml/src/ggml-cpu/sf1bit_lmhead.h`)**
+   - Accelerates giant-vocabulary (`V >= 65,536`, e.g. `248K` Qwen4/Qwen3.8 and `155K` GLM-5.3) CPU `output.weight` projections (`350–674 MB` per token) without changing GGUF weights or quant formats.
+   - **Stage 1 (1-bit XNOR + POPCNT screen):** Builds an in-RAM 1-bit sign index + row-norm table once on first call (`64.56 MB` in `~26 ms` for `248K x 2048` Qwen4; `79.92 MB` in `~36 ms` for `155K x 4096` GLM-5.3) and scores all `V` vocabulary rows in `~1.0–1.5 ms` using native `AVX-512BW`, `AVX2`, or portable scalar kernels (`1600/1600` standalone SIMD parity trials bit-exact across `scalar`, `avx2`, and `avx512bw`).
+   - **Stage 2 (exact full-precision re-score):** Re-evaluates the exact top-256 shortlisted rows directly against the original quantized `output.weight` rows (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `F16`, `BF16`, `F32`, plus repacked `Q8_0`/`Q4_K` buffers via `repack.cpp`).
+   - **Modes & Honest Trade-Off Disclosure:**
+     - `--sf1bit-lmhead off` *(default)*: 100% unchanged upstream LM-head execution.
+     - `--sf1bit-lmhead mtp` *(strict lossless target)*: Applies 2-stage screening **only** to the MTP draft context (`LLAMA_CONTEXT_TYPE_MTP`); the target verifier computes all `V` exact logits (`Qwen4-16GB`: `29.54 -> 40.20 tok/s`, `9.95 -> 1.71 ms/draft`; `GLM-5.3 194B`: `6.83 -> 7.69 tok/s`, `14.74 -> 5.46 ms/draft`). Recommended whenever strict grammar constraints, full-vocabulary logprobs, or extreme tail sampling (`top_p > 0.99`, high temperature) are needed.
+     - `--sf1bit-lmhead both` *(maximum throughput)*: Applies 2-stage screening to both MTP draft and `B <= 6` target decode batches (`Qwen4-16GB`: **`44.02 tok/s`** 3-probe / **`46.74 tok/s`** 5-probe `--sealkv k4v2`; `Q8-Smart`: **`23.29 tok/s`**; `GLM-5.3`: **`8.07 tok/s`**). Target logits outside the top-256 exact shortlist are filled with `-1e30f`, so `both` is an exact top-256 shortlist approximation (not full-vocab lossless). On greedy/standard top-k/top-p sampling, `mtp` vs `both` produced bit-identical outputs across `3/3` Qwen4-16GB AVX-512 probes, `3/3` Qwen4-16GB AVX2 probes, `5/5` Q8-Smart probes, and `3/3` GLM-5.3 probes.
+2. **Adaptive `RouteCrack 2.0` + Stockfish-PVS Fast-Stem Horizon (`common/rc_arbiter_l1.h`, `common/rc_routecrack2.h`, `common/speculative.cpp`)**
+   - Adds `kRC2SF1BitLightMoEArbiter` (`832 B` L1-resident profile) paired with quantization-invariant heavy-MoE detection (`n_params > 70B`, keeping `Qwen4-Q8-Smart` `56.4B` on the fast stem while keeping `194B` GLM-5.3 conservative), self-terminating multi-step MTP stem probing, and Stockfish-PVS killer-token promotion when a top-1 MTP draft is refuted by the transposition table.
+3. **Hardening & Upstream-Adjacent Fixes (`ggml-cpu.c`, `llama-graph.cpp`, `sf1bit_lmhead.h`)**
+   - Fixes a latent `ggml-cpu.c` edge case where cached MoE expert IDs (`g_tls_mmid_ids_valid`) with `i02 == -1` skipped zeroing `dst`.
+   - Moves SF1BIT op metadata to collision-free `op_params[14..15]` (avoiding `ggml_prec_get_src(1)` at `op_params[3]`), adds cross-context serialization (`pthread_mutex_t` / `SRWLOCK`), OOM-safe index builds, NaN/Inf input clamping, and MSVC portability wrappers.
+
+### Verified Benchmarks (`Ryzen 9 9955HX`, 16C Zen 5, 0 GPU, `Swap = 0 B`)
+
+| Model & Suite | `v3.4.0` (`off`) | `v3.5.0` (`--sf1bit-lmhead mtp`) | `v3.5.0` (`--sf1bit-lmhead both`) | Gain vs `v3.4.0` | Parity (`mtp` vs `both`) |
+|---|---:|---:|---:|---:|---|
+| **`Qwen4-35B-A3B MaxQ-16GB`** (AVX-512, no-spec) | `19.89 t/s` | - | **`22.16 t/s`** | `+11.4%` | `3/3` bit-exact vs `off` |
+| **`Qwen4-35B-A3B MaxQ-16GB`** (AVX-512, 3-probe `rc2 n5`) | `29.54 t/s` (`9.95 ms/d`) | `40.20 t/s` (`1.71 ms/d`) | **`44.02 t/s`** (`52.40` Py, `1.68 ms/d`) | **`+49.0%`** | `3/3` bit-identical |
+| **`Qwen4-35B-A3B MaxQ-16GB`** (AVX-512, 5-probe `rc2 + SealKV k4v2`) | - | - | **`46.74 t/s`** (`52.61` LRU, `49.05` Math) | `5/5 PASS` | `5/5` functional PASS |
+| **`Qwen4-35B-A3B MaxQ-16GB`** (AVX2 build, `0 %zmm`, 3-probe `rc2 n5`) | `31.85 t/s` (`7.27 ms/d`) | `36.39 t/s` (`2.39 ms/d`) | **`38.01 t/s`** (`2.37 ms/d`) | **`+19.3%`** | `3/3` bit-identical |
+| **`Qwen4-35B-A3B Q8-Smart`** (5-probe `rc2 + SealKV k4v2`, `n3`) | `19.04 t/s` (`10.38 ms/d`) | `20.32 t/s` (`n5`, `2.29 ms/d`) | **`23.29 t/s`** (`24.22` Py, `2.72 ms/d`) | **`+22.3%`** | `5/5` bit-identical, `5/5 PASS` |
+| **`GLM-5.3-Flash` (`194.2B` GGUF)** (3-probe `rc2`, `0 B` swap) | `6.83 t/s` (`14.74 ms/d`) | `7.69 t/s` (`5.46 ms/d`) | **`8.07 t/s`** (`5.42 ms/d`) | **`+18.2%`** | `3/3` bit-identical across all 3 |
+| **`GLM-5.3-Flash` (`194.2B` GGUF)** (5-probe warm A-B-A `SealKV k4v2`) | `7.52 t/s` (`15.65 ms/d`) | - | **`8.03 t/s`** mean (`8.15` peak, `5.47 ms/d`) | **`+6.8%` warm** | `5/5 PASS`, `0 B` swap |
+
+### Quick Start (`v3.5.0` `--sf1bit-lmhead` + `RouteCrack 2.0` + `SealKV`)
+
+```bash
+# Qwen4-35B-A3B MaxQ-16GB-AllInOne (up to 44-46.7 tok/s pure CPU):
+MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_64-avx512 \
+  -m Synchopate-Qwen4-35B-A3B-MaxQ-16GB-AllInOne.gguf \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 5 --sf1bit-lmhead both --jinja
+
+# Qwen4-35B-A3B Q8-Smart (23.3-24.1 tok/s pure CPU; use --sf1bit-lmhead mtp for strict grammars/logprobs):
+MODCHIP_PIN_CORES=1 RC_TABLES_DIR=/nonexistent ./llama-server-modchip-linux-x86_64-avx512 \
+  -m Synchopate-Qwen4-35B-A3B-Q8-Smart.gguf --ple Qwen4-35B-A3B-engram-MXFP4.gguf \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 3 --sf1bit-lmhead both --jinja
+```
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v3.5.0 SHA256SUMS)
+Built on ubuntu:20.04 (`g++-10.5.0` + CMake `3.31.6`, `GLIBC <= 2.30`, static `libgomp.a` + `libstdc++.a` + `libgcc.a`, `0 %zmm` in `-avx2`, `0 vdpbf16ps` in `-avx512`, `0` dynamic `libgomp`/`libstdc++`/`libssl` dependencies, `162/162` `test-llama-archs` PASS, `4942/4942` `test-backend-ops` PASS):
+- beb8052d9c1c1caa80923a5082da4ff106ecbb42d067d762239af0e1dee749a6  llama-modchip-v3.5.patch
+- 8abcc044f38e33936d3dccae843b34a5089b5dca4299feb730809dc2cc652799  llama-server-modchip-linux-x86_64-avx512
+- d0d7f8bf19cfa390453d7cb5cee32653253d5792821c31d449e26c8cf5b617bb  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- bca3991a1acdecc85a4049ac467bda89bb869c08bbd43d8423d25cbd6478eca7  llama-cli-modchip-linux-x86_64-avx512
+- 7f4b6817a32a9075bf6795f3efdf128e36db633d6a1f79e313c773ac9ee3eae2  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- dc07f931b07a37515c30d845a48ba33cf5becc4f150c58d70c54170c868b4ec6  llama-bench-modchip-linux-x86_64-avx512
+- 6518d45a5624ec9b38caa0db497e9e210f0521c8d0845253a788fc234ce3666e  llama-bench-modchip-linux-x86_64-avx2
+- 43cdf6204fbc13ab420ef4643fd6671108645fc30863bd4876ef3e114b5695c0  llama-perplexity-modchip-linux-x86_64-avx512
+- 755ffc20e5d91da2a61f9dc6344142ee28c65fb758b7dc56b3cc4b4e1402722b  llama-perplexity-modchip-linux-x86_64-avx2
+- 193fc73dd5a92d0e21dfc1793179da1af068a8df78a38a749d676f4c82afbcee  llama-quantize-modchip-linux-x86_64-avx512
+- e3994c43e5d41201900d626acd0fe93f4e5e1758882558cd32cbdc5f3b2a5271  llama-quantize-modchip-linux-x86_64-avx2
+- 435743f8ff12db04c77e0ccae09f2eefece116a78455933e6722e10d36079cb2  llama-modchip-v3.5.0-linux-x86_64.tar.gz
+
+---
+
+## v3.4.0 - Native Pure-CPU Qwen4 Loop Adapter (T=2/T=3 + HanaLLM B2+ Pullback), Upstream PR #33873 QSA Bypass (+ ggml-alloc Fix), MTP Vocab Trim & Multi-Slot SealKV Fix
+
+> **1-Click Qwen4-35B-A3B Single-File AllInOne & Modular GGUFs:** [**Synchopate/Qwen4-35B-A3B-MaxQ-GGUF**](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-GGUF) | **Uncensored Line:** [**Synchopate/Qwen4-35B-A3B-MaxQ-Abliterated-GGUF**](https://huggingface.co/Synchopate/Qwen4-35B-A3B-MaxQ-Abliterated-GGUF)
+> **Compatible Loop Adapter Weights:** [**sliderforthewin/Looped-Qwen4-35B-A3B**](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (loads unmodified default_t3 safetensors bundles directly; pure CPU verified, GPU backends not yet tested)
+
+### What's New in v3.4.0
+
+1. **Native Pure-CPU Qwen4 Loop Adapter (--loop-adapter, --loop-passes, --loop-pullback, --loop-cd-omega, --loop-cd-ref)**
+   - Runs looped-transformer Core passes (L12..L27, 16 layers looped -> effective 56L at T=2, effective 72L at T=3) directly inside llama-server, llama-cli, and llama-perplexity using unmodified @sliderforthewin Looped-Qwen4-35B-A3B safetensors bundles (44.81 MiB F32 weights buffer at T=3, 44.50 MiB at T=2 + B2+), with isolated per-pass Core KV/GDN/Indexer caches and full compatibility with --sealkv k4v2 and --spec-type routecrack2.
+   - **HanaLLM B2+ Per-Stream Pullback (--loop-pullback b2plus or c0,c1,c2,c3):** Implements the 4-parameter per-stream depth pullback R_out[s] = h_T[s] + c_s * (h_T[s] - h_{T-1}[s]) with c = [-0.380894, -0.435584, -0.400372, -0.216942] (credit: [HanaLLM, MIT](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/5)), verified 0.000e+00 max abs error vs reference.
+2. **Upstream ggml-org/llama.cpp PR #33873 Lossless QSA Prefix-Mask Bypass**
+   - Integrates [ggml-org/llama.cpp#33873](https://github.com/ggml-org/llama.cpp/pull/33873) (credit: @abdelkareemkobo) to bypass redundant QSA Lightning Indexer scoring, top-k, and mask scatter while all live k-pools fit inside indexer_top_k (2048 tokens), while keeping raw and pooled keys updated for exact transitions past 2048.
+   - Adds causal_attn and indexer_kpool_by_order guards, explicit can_reuse bypass-topology checks, and an A/B toggle (LLAMA_MODCHIP_QSA_NO_BYPASS=1).
+3. **Upstream ggml-alloc.c Orphan-Leaf Reallocation Fix (3711324)**
+   - Fixes a stale/undersized leaf allocation and assert crash exposed when PR #33873 runs alongside Qwen4 MTP speculative decoding: ggml_gallocr_needs_realloc() validated graph->nodes and node->src but skipped graph->leafs. When n_pool grew across a kpool_pad step inside graph_mtp, bypassed pool leaves were reused at their smaller prior allocation and corrupted the adjacent inp->tokens leaf (-67044352), tripping GGML_ASSERT in ggml_compute_forward_get_rows. Validating graph->leafs[i] against leaf_allocs[i].leaf restores the ggml_gallocr_init_tensor invariant (zero unexpected graph reallocs observed across our full suite).
+4. **Multi-Slot SealKV QSA Crash Fix (1e7683a / d2413cd)**
+   - Fixes a v3.3.0 crash under -np > 1 --no-kv-unified --sealkv k4v2 where build_attn_qsa reshaped the QSA mask using total allocated streams instead of active ubatch streams. Sequential -np 2 --no-kv-unified verified bit-identical to -np 1; concurrent -np 2 (--no-kv-unified and --kv-unified regression test) verified leak-free at T=3 --sealkv k4v2.
+5. **MTP Vocab Trim (--mtp-vocab-trim N) for Qwen4 Speculative Drafting**
+   - Optional LM-head row trim on the Qwen4 MTP draft head (--mtp-vocab-trim 65536 / 98304 speeds up Q8-Smart decode by +7% to +8% in single-run sweeps with minimal or zero acceptance drop).
+
+### Verified Benchmarks (Single-Tenant Pure CPU, Ryzen 9 9955HX, -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 --spec-draft-n-max 3)
+
+#### 1. MaxQ-16GB-AllInOne (17.43 GB GGUF) - Filled-Context Memory & Throughput
+
+| Context (prompt_n) | Mode | Speculation | Prefill (tok/s) | Decode (tok/s) | VmHWM (GiB) | RssAnon (GiB) |
+|---|---|---|---:|---:|---:|---:|
+| 4096 (37) | T=1 | none / routecrack2 | 100.21 / 88.75 | 20.58 / **26.03** (+26.5%) | 8.38 / 8.80 | 0.87 / 0.99 |
+| 4096 (37) | T=2 | none / routecrack2 | 74.68 / 67.93 | 15.40 / **20.71** (+34.5%) | 8.57 / 9.06 | 1.02 / 1.18 |
+| 4096 (37) | T=2 + B2+ | none / routecrack2 | 75.46 / 69.41 | 15.06 / **19.69** (+30.7%) | 8.23 / 9.13 | 1.02 / 1.18 |
+| 4096 (37) | T=3 (72L) | none / routecrack2 | 58.89 / 52.67 | 12.03 / **16.72** (+39.0%) | 8.73 / 9.28 | 1.12 / 1.31 |
+| **32768 (8,488)** | T=1 | routecrack2 | 183.64 | **24.18** | **11.29** | 1.62 |
+| **32768 (8,488)** | T=2 | routecrack2 | 132.74 | 18.09 | 11.48 | 1.91 |
+| **32768 (8,488)** | T=2 + B2+ | routecrack2 | 132.78 | 17.69 | 11.54 | 1.93 |
+| **32768 (8,488)** | **T=3 (72L)** | routecrack2 | 104.23 | **15.28** | **11.74** (+0.45 GiB) | 2.14 |
+
+At 32K context filled with 8,488 real prompt tokens, T=3 (effective 72L) uses 11.74 GiB peak process RSS (VmHWM) on the test host (+0.45 GiB over T=1) at 15.28 tok/s pure CPU. Speculative RouteCrack 2.0 yields a larger relative gain at T=3 (+39.0%) than T=1 (+26.5%), likely because the costlier 3-pass target makes multi-token verify batching more valuable per draft step.
+
+#### 2. Perplexity (WikiText-2, --sealkv k4v2)
+
+| Model | Window | T=1 | T=2 | T=2 + B2+ | T=3 |
+|---|---|---:|---:|---:|---:|
+| Q8-Smart + engram-MXFP4 | 30 x 512 | 6.0349 ± 0.1770 | 6.0572 ± 0.1783 | 6.0466 ± 0.1777 | 6.0424 ± 0.1776 |
+| Q8-Smart + engram-MXFP4 | 4 x 4096 (>2048 QSA) | 5.6507 ± 0.1562 | - | - | 5.6280 ± 0.1554 |
+| MaxQ-16GB-AllInOne | 30 x 512 | 7.1452 ± 0.2183 | 7.1686 ± 0.2196 | 7.1446 ± 0.2187 | 7.1614 ± 0.2193 |
+
+*All PPL differences across T=1, T=2, T=2 + B2+, and T=3 sit within the reported standard errors (±0.16 to ±0.22).*
+
+#### 3. --mtp-vocab-trim Sweep (Q8-Smart, RouteCrack 2.0, 547 prompt -> 256 gen, single run per setting)
+
+| --mtp-vocab-trim | Decode (tok/s) | Delta vs 0 | Draft Accepted / Generated |
+|---:|---:|---:|---:|
+| 0 (full 248K) | 16.57 | baseline | 125 / 174 (71.8%) |
+| 32768 | 17.43 | +5.2% | 117 / 187 (62.6%) |
+| 65536 | 17.90 | +8.0% | 123 / 177 (69.5%) |
+| 98304 | 17.73 | +7.0% | 125 / 174 (71.8%) |
+
+#### 4. Verification Summary
+- **Loop math unit parity:** 22 / 22 PASS across reference fixtures (mlx/sushi max_abs <= 1.907e-6, nodrms <= 4.768e-7, b2plus_pullback max_abs = 0.000e+00, plus negative CLI and manifest validation).
+- **PR #33873 bypass parity:** 9 / 9 EXACT_MATCH=True across T=1 -fa on --sealkv k4v2, T=1 -fa off (F32 mask), and T=3 --sealkv k4v2 on short_bypass (35 tok), mid-decode decode_cross_2048 (1989 -> 2117 tok), and cross_2048 (3839 tok). On our AVX-512 test host, single-run throughput delta was -2.2% to +1.6% decode and -5.8% to +4.6% prefill (within the single-run noise band).
+- **Multi-slot (-np 2 --sealkv k4v2 at T=3):** Sequential -np 2 --no-kv-unified bit-identical to -np 1; concurrent -np 2 (--no-kv-unified and --kv-unified regression test) pass with zero cross-slot contamination.
+- **Small directional task slice (IT150 + HumanEval12):** Accuracy deltas across T=1 / T=2 / T=2+B2+ / T=3 sit within overlapping 95% Wilson CIs (Q8-Smart: IT150 107 -> 111 / 108 / 111, HE12 10/12 across all four; MaxQ-16GB: IT150 105 -> 109 / 107 / 105, HE12 9/12 across all four). In this single n=12 run on Q8-Smart, --loop-pullback b2plus removed T=2's one truncation (1 -> 0) and cut wall time by 41.9% (556.3s -> 323.4s).
+
+### Quick Start (T=3 or T=2 + B2+ Pure CPU)
+
+```bash
+# Effective 72-layer Qwen4 at 32K context (11.74 GiB peak process RSS on test host):
+./llama-server \
+  -m Synchopate-Qwen4-35B-A3B-MaxQ-16GB-AllInOne.gguf \
+  --loop-adapter /path/to/Looped-Qwen4-35B-A3B/default_t3 --loop-passes 3 \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 3 --jinja
+
+# Faster 56-layer mode with HanaLLM B2+ per-stream pullback:
+./llama-server \
+  -m Synchopate-Qwen4-35B-A3B-MaxQ-16GB-AllInOne.gguf \
+  --loop-adapter /path/to/Looped-Qwen4-35B-A3B/default_t3 --loop-passes 2 --loop-pullback b2plus \
+  -c 32768 -t 15 -tb 15 --poll 0 --poll-batch 0 -b 512 -ub 512 \
+  -fa on -ctk q8_0 -ctv q8_0 --sealkv k4v2 --cache-ram 0 \
+  --spec-type routecrack2 --spec-draft-n-max 3 --jinja
+```
+
+### Credits
+- **@sliderforthewin** - [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) adapter architecture & weights
+- **@HanaLLM** - B2+ per-stream pullback analysis & coefficients (MIT, [Looped-Qwen4-35B-A3B#5](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/5))
+- **@abdelkareemkobo** - Lossless QSA prefix-mask bypass ([ggml-org/llama.cpp#33873](https://github.com/ggml-org/llama.cpp/pull/33873))
+
+### 12 Rebuilt Static-libgomp Portable GLIBC 2.30 Linux x86_64 Binaries, Tarball & Patch (v3.4.0 SHA256SUMS)
+Built on ubuntu:20.04 (g++-10.5.0 + CMake 3.28.6, GLIBC <= 2.30, static libgomp.a + libstdc++.a + libgcc.a, 0 %zmm in -avx2, 0 vdpbf16ps in -avx512, 0 dynamic libgomp/libstdc++/libssl dependencies, embedded Web UI):
+- 7e40984b83d0d2b14fb5a463a220f8eb59931bebe49b757071a8c4ecbfdb375b  llama-modchip-v3.4.patch
+- 7dde61ee3996deac8461efb44872c7dc480bc5f661694a728e7d86f8ad7b952e  llama-server-modchip-linux-x86_64-avx512
+- f42d60bf90178dd8e0770bd095183df4fc727fd2a2449174fc3148eeb47c803c  llama-server-modchip-linux-x86_64-avx2 (and llama-server-modchip-linux-x86_64)
+- 6e012a345d0d1093d2958c22ac5e603212d915714c1b12cb554815d4967115dc  llama-cli-modchip-linux-x86_64-avx512
+- 4296cc71d26e28031f4963fc2a692d10090df9cea6007e79c674d6587cb012c1  llama-cli-modchip-linux-x86_64-avx2 (and llama-cli-modchip-linux-x86_64)
+- 8b475c396c9cb99ef83a324ebd2175be96910e6e46cce64b35d2dd493354a3a3  llama-bench-modchip-linux-x86_64-avx512
+- c92342397c6feb66f75fe87670785d3f0a439b1c40e31242604b5a82db2132cc  llama-bench-modchip-linux-x86_64-avx2
+- 05e3028bf70e61b8f58cfb0fe8bc257baad00fbdbb74fcdf6f696ec491ec6f2e  llama-perplexity-modchip-linux-x86_64-avx512
+- be7fc596ae2868c925e8a53d43a2b0f782ec7e6e39e65e87217c2d454d90e689  llama-perplexity-modchip-linux-x86_64-avx2
+- 4a68f0af8514dc4d5c8cab47cd7369a65a99fff510648eea30fec4aeb6b0d014  llama-quantize-modchip-linux-x86_64-avx512
+- c82eb767c1e916c0af18e5e5c14bfd4be7bd4a0b8f74aaec1f4cf011f3d92d52  llama-quantize-modchip-linux-x86_64-avx2
+- 47f84796cb13f0167a63f3b1229d95861e0120a1bd0505dda354e676fe39525c  llama-modchip-v3.4.0-linux-x86_64.tar.gz
 
 ---
 
